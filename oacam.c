@@ -14,7 +14,7 @@
  *   campath enable 0|1 | clear | print | save <file> | load <file>   HLAE's mirv_campath (campath.h)
  *   fly [fwd right up pitch yaw]                  free camera from the view on screen; rates in units/s and deg/s
  *   glow on|off | glow RRGGBB RRGGBB              x-ray outlines on or off, or their T and CT colours
- *   cmd addAtTick <tick> <command> | enabled 0|1 | clear | print   HLAE's mirv_cmd (cmdsched.h)
+ *   cmd addAtTick|addAtTime|addTick|add|edit|remove|enabled|clear|print|load|save ...   HLAE's mirv_cmd (cmdsched.h)
  * The campath and cmd commands are also the console commands mirv_campath and mirv_cmd, as in HLAE.
  */
 #define _GNU_SOURCE
@@ -57,11 +57,12 @@ static double g_t0, g_secs;
 static char g_exec[1024]; /* commands waiting for the game thread */
 static void** g_globals_slot; /* where the client keeps its CGlobalVars pointer */
 static volatile float g_curtime = -1;
+static float g_interp; /* how far the frame is between ticks */
 static campath g_cp;
 static int g_cp_on;
 static campath_view g_seen;  /* the game's own view this frame (where `fly` starts) */
 static campath_view g_shown; /* what's on screen this frame, ours or the game's, for `campath add` */
-static cmdsched g_cmds;
+static cmdsched g_cmds = {.last_tick = -1, .last_time = -1};
 static char g_due[CMDSCHED_MAX * CMDSCHED_LEN + 1]; /* this frame's due commands */
 
 static double now(void) {
@@ -132,20 +133,7 @@ static void handle(const char* buf, char* out, size_t outlen) {
       snprintf(out, outlen, "usage: campath add [t x y z pitch yaw roll fov] | start | enable 0|1 | clear | print | save <file> | load <file>");
     }
   } else if (!strncmp(buf, "cmd", 3) && (buf[3] == ' ' || !buf[3])) {
-    double tick;
-    int at = 0, on;
-    snprintf(out, outlen, "ok");
-    if (sscanf(buf, "cmd addAtTick %lf %n", &tick, &at) == 1 && at && buf[at]) {
-      if (!cmdsched_add(&g_cmds, tick, buf + at)) snprintf(out, outlen, "err full or too long");
-    } else if (sscanf(buf, "cmd enabled %d", &on) == 1) {
-      g_cmds.off = !on;
-    } else if (!strcmp(buf, "cmd clear")) {
-      g_cmds.n = 0;
-    } else if (!strcmp(buf, "cmd print")) {
-      snprintf(out, outlen, "cmd %d commands, %s, last tick %.0f", g_cmds.n, g_cmds.off ? "off" : "on", g_cmds.last);
-    } else {
-      snprintf(out, outlen, "usage: cmd addAtTick <tick> <command> | enabled 0|1 | clear | print");
-    }
+    cmdsched_console(&g_cmds, buf + 3, out, outlen);
   } else if (!strncmp(buf, "exec ", 5)) {
     size_t have = strlen(g_exec), add = strlen(buf + 5);
     if (have + add + 2 < sizeof g_exec) {
@@ -156,7 +144,7 @@ static void handle(const char* buf, char* out, size_t outlen) {
 }
 
 static void poll_commands(void) {
-  char buf[512], out[200];
+  char buf[512], out[8192];
   for (;;) {
     struct sockaddr_in from;
     socklen_t flen = sizeof from;
@@ -188,12 +176,18 @@ static void (*g_msg)(const char*, ...);
 static void console_line(const char* args, const char* name, const char* as) {
   const char* line = memmem(args, 1024, name, strlen(name));
   if (!line) return;
-  char buf[512], out[200];
+  char buf[512], out[8192];
   snprintf(buf, sizeof buf, "%s%s", as, line + strlen(name));
   size_t n = strlen(buf);
   while (n && (buf[n - 1] == ' ' || buf[n - 1] == '\n')) buf[--n] = 0;
   handle(buf, out, sizeof out);
-  if (out[0] && g_msg) g_msg("%s\n", out);
+  /* A line per call, as HLAE prints: `mirv_cmd print` can run to kilobytes. */
+  for (char* l = out; *l && g_msg;) {
+    char* nl = strchr(l, '\n');
+    if (nl) *nl = 0;
+    g_msg("%s\n", l);
+    l = nl ? nl + 1 : l + strlen(l);
+  }
 }
 
 static void on_mirv_campath(void* self, void* ctx, const char* args) {
@@ -237,7 +231,10 @@ static double lerp_angle(double a, double b, double e) {
 /* Called from SetUpView in place of engine->IsPlayingDemo(), with the CViewSetup. */
 static int on_setup_view(unsigned char* setup) {
   /* CGlobalVars: curtime is the float at +48 (HLAE's MirvTime). */
-  if (g_globals_slot && *g_globals_slot) g_curtime = *(float*)((unsigned char*)*g_globals_slot + 48);
+  if (g_globals_slot && *g_globals_slot) {
+    g_curtime = *(float*)((unsigned char*)*g_globals_slot + 48);
+    g_interp = *(float*)((unsigned char*)*g_globals_slot + 56); /* interpolation amount, as HLAE's MirvTime */
+  }
   {
     const float* o = (const float*)(setup + OFF_ORIGIN);
     const float* r = (const float*)(setup + OFF_ANGLES);
@@ -288,9 +285,11 @@ static int on_setup_view(unsigned char* setup) {
   void* engine = *g_engine_slot;
   /* ISource2EngineToClient::ExecuteClientCmd, slot 51 (HLAE's cdll_int.h); IsPlayingDemo is 42. */
   void (*execute)(void*, int, const char*, int, double, uint64_t) = (*(void (***)(void*, int, const char*, int, double, uint64_t))engine)[51];
-  /* ISource2EngineToClient::GetDemoFile is slot 69, IDemoFile::GetDemoTick slot 3 (HLAE's MirvTime). */
+  /* HLAE's command system tick: ISource2EngineToClient::GetDemoFile (slot 69), IDemoFile::GetDemoTick
+     (slot 3), plus the interpolation amount; 0 without a demo. Its time is curtime. */
   void* demo = (*(void* (***)(void*))engine)[69](engine);
-  if (demo && cmdsched_due(&g_cmds, (*(int (***)(void*))demo)[3](demo), g_due, sizeof g_due))
+  double tick = demo ? (*(int (***)(void*))demo)[3](demo) + (double)g_interp : 0;
+  if (cmdsched_due(&g_cmds, tick, g_curtime, g_due, sizeof g_due))
     for (const char* c = g_due; *c; c += strlen(c) + 1) execute(engine, 0, c, 1, NAN, 0);
   if (g_exec[0]) {
     execute(engine, 0, g_exec, 1, NAN, 0);

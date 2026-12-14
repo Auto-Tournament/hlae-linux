@@ -26,7 +26,7 @@ This is not an official HLAE project and isn't affiliated with advancedfx. It's 
 - `mirv_campath` as in HLAE: keyframes on the game clock, smooth position, rotation and FOV, and HLAE's campath XML for save and load
 - A free camera that starts from whatever is on screen
 - X-ray outlines in your own T and CT colours
-- Run console commands in the game from outside it, or at a demo tick with `mirv_cmd addAtTick`
+- Run console commands in the game from outside it, or at a demo tick or game time with `mirv_cmd`
 - Read the game time on screen
 
 ## Build
@@ -41,7 +41,7 @@ That gives you `liboacam.so`. The campath maths and the tick schedule have their
 
 ```bash
 cc -std=c11 -Wall -Wextra -o campath_test campath_test.c -lm && ./campath_test
-cc -std=c11 -Wall -Wextra -o cmdsched_test cmdsched_test.c && ./cmdsched_test
+cc -std=c11 -Wall -Wextra -o cmdsched_test cmdsched_test.c -lm && ./cmdsched_test
 ```
 
 ## Use
@@ -71,8 +71,12 @@ echo "cam 0 0 128 10 90 90" | nc -u -w0 127.0.0.1 27999
 | `campath add [t x y z pitch yaw roll fov]` | Add a key; with no numbers, the view on screen at the current game time |
 | `campath enable 0\|1`, `clear`, `print`, `save <file>`, `load <file>` | HLAE's `mirv_campath` |
 | `glow on\|off`, `glow RRGGBB RRGGBB` | X-ray outlines on or off, or their T and CT colours |
-| `cmd addAtTick <tick> <command>` | Run a console command when the demo passes that tick, as HLAE's `mirv_cmd` |
-| `cmd enabled 0\|1`, `clear`, `print` | Pause, empty or show that schedule |
+| `cmd addAtTick <tick> <command>`, `addAtTime <time> <command>` | Run a console command when the demo passes that tick, or the game that time, as HLAE's `mirv_cmd` |
+| `cmd addTick <command>`, `add <command>` | The same, at the tick or time on screen |
+| `cmd edit start`, `edit startTick [tick]`, `edit startTime [time]` | Move the whole schedule to start now, or at that tick or time |
+| `cmd edit cmd <index> start\|end [noAuto] <value>`, `epsilon 0\|1`, `cmd <command>` | Change one scheduled command |
+| `cmd remove <index>`, `enabled 0\|1`, `clear`, `print` | Remove one, pause, empty or list the schedule |
+| `cmd save <file>`, `load <file>` | HLAE's command XML |
 
 The campath and cmd commands also work in the game console as `mirv_campath` and `mirv_cmd`, the same as in HLAE.
 
