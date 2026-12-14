@@ -57,7 +57,6 @@ static double g_t0, g_secs;
 static char g_exec[1024]; /* commands waiting for the game thread */
 static void** g_globals_slot; /* where the client keeps its CGlobalVars pointer */
 static volatile float g_curtime = -1;
-static float g_interp; /* how far the frame is between ticks */
 static campath g_cp;
 static int g_cp_on;
 static campath_view g_seen;  /* the game's own view this frame (where `fly` starts) */
@@ -230,10 +229,11 @@ static double lerp_angle(double a, double b, double e) {
 
 /* Called from SetUpView in place of engine->IsPlayingDemo(), with the CViewSetup. */
 static int on_setup_view(unsigned char* setup) {
+  float interp = 0; /* how far the frame is between ticks */
   /* CGlobalVars: curtime is the float at +48 (HLAE's MirvTime). */
   if (g_globals_slot && *g_globals_slot) {
     g_curtime = *(float*)((unsigned char*)*g_globals_slot + 48);
-    g_interp = *(float*)((unsigned char*)*g_globals_slot + 56); /* interpolation amount, as HLAE's MirvTime */
+    interp = *(float*)((unsigned char*)*g_globals_slot + 56); /* interpolation amount, as HLAE's MirvTime */
   }
   {
     const float* o = (const float*)(setup + OFF_ORIGIN);
@@ -288,9 +288,9 @@ static int on_setup_view(unsigned char* setup) {
   /* HLAE's command system tick: ISource2EngineToClient::GetDemoFile (slot 69), IDemoFile::GetDemoTick
      (slot 3), plus the interpolation amount; 0 without a demo. Its time is curtime. */
   void* demo = (*(void* (***)(void*))engine)[69](engine);
-  double tick = demo ? (*(int (***)(void*))demo)[3](demo) + (double)g_interp : 0;
-  if (cmdsched_due(&g_cmds, tick, g_curtime, g_due, sizeof g_due))
-    for (const char* c = g_due; *c; c += strlen(c) + 1) execute(engine, 0, c, 1, NAN, 0);
+  double tick = demo ? (*(int (***)(void*))demo)[3](demo) + (double)interp : 0;
+  cmdsched_due(&g_cmds, tick, g_curtime, g_due, sizeof g_due);
+  for (const char* c = g_due; *c; c += strlen(c) + 1) execute(engine, 0, c, 1, NAN, 0);
   if (g_exec[0]) {
     execute(engine, 0, g_exec, 1, NAN, 0);
     g_exec[0] = 0;

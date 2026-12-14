@@ -17,6 +17,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include "campath.h" /* campath_attr */
 
 #define CMDSCHED_MAX 256
 #define CMDSCHED_LEN 256
@@ -80,24 +82,23 @@ static inline int cmdsched_overlaps(const cmdsched_entry* e, double last, double
 }
 
 /* Copies the commands due this frame into `due`, each ending in NUL and the list in an empty string, so
- * running them (mirv_cmd clear, say) can't disturb the schedule. Returns how many. A tick of 0 is not a
- * frame on the tick schedule: there is no demo, or the demo UI's previous-tick button passes through 0. */
-static inline int cmdsched_due(cmdsched* s, double tick, double time, char* due, size_t size) {
+ * running them (mirv_cmd clear, say) can't disturb the schedule. A tick of 0 is not a frame on the tick
+ * schedule: there is no demo, or the demo UI's previous-tick button passes through 0 (as in HLAE). */
+static inline void cmdsched_due(cmdsched* s, double tick, double time, char* due, size_t size) {
   size_t used = 0;
-  int count = 0;
   for (int kind = 0; kind < 2; ++kind) {
-    double now = kind ? time : tick, *last = kind ? &s->last_time : &s->last_tick;
+    double now = kind ? time : tick;
+    double* last = kind ? &s->last_time : &s->last_tick;
     if (!kind && tick == 0) continue;
     if (!s->off && *last != now)
       for (int i = 0; i < s->n; ++i) {
         size_t len = strlen(s->e[i].cmd) + 1;
         if (s->e[i].time == kind && s->e[i].cmd[0] && cmdsched_overlaps(&s->e[i], *last, now) && used + len < size)
-          memcpy(due + used, s->e[i].cmd, len), used += len, ++count;
+          memcpy(due + used, s->e[i].cmd, len), used += len;
       }
     *last = now;
   }
   due[used] = 0;
-  return count;
 }
 
 static inline void cmdsched_xml_text(FILE* f, const char* s) {
@@ -127,12 +128,10 @@ static inline int cmdsched_save(const cmdsched* s, const char* path) {
   return fclose(f) == 0;
 }
 
-/* The value of attribute `name` in the tag [tag, end), or NULL. */
-static inline const char* cmdsched_attr(const char* tag, const char* end, const char* name) {
-  char pat[32];
-  snprintf(pat, sizeof pat, " %s=\"", name);
-  const char* a = strstr(tag, pat);
-  return a && a < end ? a + strlen(pat) : NULL;
+/* The first `needle` that starts in [from, to), or NULL. */
+static inline const char* cmdsched_find(const char* from, const char* to, const char* needle) {
+  const char* p = strstr(from, needle);
+  return p && p < to ? p : NULL;
 }
 
 /* XML text [from, to) into `out` with entities decoded (rapidxml's set) and surrounding space trimmed. */
@@ -145,15 +144,18 @@ static inline int cmdsched_xml_value(const char* from, const char* to, char* out
     if (c == '&') {
       static const char* const names[] = {"amp;", "lt;", "gt;", "quot;", "apos;"};
       static const char chars[] = "&<>\"'";
-      int found = 0;
-      for (int i = 0; i < 5 && !found; ++i)
-        if (!strncmp(from, names[i], strlen(names[i])) && from + strlen(names[i]) <= to)
-          c = (unsigned char)chars[i], from += strlen(names[i]), found = 1;
-      if (!found && *from == '#') {
+      if (*from == '#') {
         char* stop;
         unsigned long v = from[1] == 'x' ? strtoul(from + 2, &stop, 16) : strtoul(from + 1, &stop, 10);
         if (*stop == ';' && stop < to && v && v < 0x110000) c = v, from = stop + 1;
-      }
+      } else
+        for (int i = 0; i < 5; ++i) {
+          size_t n = strlen(names[i]);
+          if (from + n <= to && !strncmp(from, names[i], n)) {
+            c = (unsigned char)chars[i], from += n;
+            break;
+          }
+        }
     }
     /* UTF-8 for numeric references, as rapidxml does. */
     char enc[4];
@@ -191,28 +193,25 @@ static inline int cmdsched_load(cmdsched* s, const char* path) {
     if (!tag_end) return 0;
     const char* close = tag_end[-1] == '/' ? tag_end : strstr(tag_end, "</c>");
     if (!close) return 0;
-    const char* formatted = cmdsched_attr(el, tag_end, "formated");
-    if ((formatted && atoi(formatted)) || (close > tag_end && strstr(tag_end, "<curve") && strstr(tag_end, "<curve") < close))
-      return -1;
+    double formatted = 0, eps = 1, end, low;
+    (void)campath_attr(el, tag_end, "formated", &formatted);
+    if (formatted != 0 || cmdsched_find(tag_end, close, "<curve")) return -1;
     /* The last <body> wins; without one, the element's own text. */
     const char *from = tag_end + 1, *to = close;
-    for (const char* b = strstr(tag_end, "<body>"); b && b < close; b = strstr(b + 6, "<body>")) {
+    for (const char* b = cmdsched_find(tag_end, close, "<body>"); b; b = cmdsched_find(b + 6, close, "<body>")) {
       from = b + 6;
-      to = strstr(from, "</body>");
-      if (!to || to > close) return 0;
+      to = cmdsched_find(from, close, "</body>");
+      if (!to) return 0;
     }
-    if (to == close && strchr(from, '<') && strchr(from, '<') < close) to = strchr(from, '<');
+    const char* lt = cmdsched_find(from, close, "<");
+    if (to == close && lt) to = lt;
     char cmd[CMDSCHED_LEN];
-    if (close == tag_end) cmd[0] = 0;
-    else if (!cmdsched_xml_value(from, to, cmd, sizeof cmd)) return 0;
-    const char* eps = cmdsched_attr(el, tag_end, "epsilon");
-    const char* end = cmdsched_attr(el, tag_end, "end");
-    for (int time = 0; time < 2; ++time) { /* an element with both tick and t is added to both, as in HLAE */
-      const char* at = cmdsched_attr(el, tag_end, time ? "t" : "tick");
-      if (!at) continue;
-      double low = strtod(at, NULL);
-      if (!cmdsched_add(&next, time, low, end ? strtod(end, NULL) : low, !eps || atoi(eps) != 0, cmd)) return 0;
-    }
+    if (!cmdsched_xml_value(from, to, cmd, sizeof cmd)) return 0;
+    (void)campath_attr(el, tag_end, "epsilon", &eps);
+    int ranged = campath_attr(el, tag_end, "end", &end);
+    for (int time = 0; time < 2; ++time) /* an element with both tick and t is added to both, as in HLAE */
+      if (campath_attr(el, tag_end, time ? "t" : "tick", &low) && !cmdsched_add(&next, time, low, ranged ? end : low, eps != 0, cmd))
+        return 0;
     el = close;
   }
   memcpy(s->e, next.e, (size_t)next.n * sizeof next.e[0]);
@@ -221,28 +220,31 @@ static inline int cmdsched_load(cmdsched* s, const char* path) {
 }
 
 /* Console words are case-insensitive, as in HLAE. */
-static inline int cmdsched_is(const char* word, const char* name) {
-  for (; *word && *name; ++word, ++name)
-    if (tolower((unsigned char)*word) != tolower((unsigned char)*name)) return 0;
-  return !*word && !*name;
+static inline int cmdsched_is(const char* word, const char* name) { return !strcasecmp(word, name); }
+
+static inline const char* cmdsched_rest(const char* p) {
+  while (*p == ' ' || *p == '\t') ++p;
+  return p;
 }
 
 /* The next word of a console line into `w` ("quoted" or bare); returns what follows. */
 static inline const char* cmdsched_word(const char* p, char* w, size_t size) {
   size_t k = 0;
-  while (*p == ' ' || *p == '\t') ++p;
+  p = cmdsched_rest(p);
   int quoted = *p == '"';
-  p += quoted;
+  if (quoted) ++p;
   for (; *p && (quoted ? *p != '"' : *p != ' ' && *p != '\t'); ++p)
     if (k + 1 < size) w[k++] = *p;
-  p += quoted && *p;
+  if (quoted && *p) ++p;
   w[k] = 0;
   return p;
 }
 
-static inline const char* cmdsched_rest(const char* p) {
-  while (*p == ' ' || *p == '\t') ++p;
-  return p;
+/* A command's index from the console, or -1. */
+static inline long cmdsched_index(const cmdsched* s, const char* w) {
+  char* stop;
+  long i = strtol(w, &stop, 10);
+  return w[0] && !*stop && i >= 0 && i < s->n ? i : -1;
 }
 
 __attribute__((format(printf, 3, 4))) static inline void cmdsched_say(char* out, size_t size, const char* fmt, ...) {
@@ -272,10 +274,9 @@ static inline void cmdsched_print(const cmdsched* s, char* out, size_t size) {
 static inline void cmdsched_edit_cmd(cmdsched* s, const char* p, char* out, size_t size) {
   char w[CMDSCHED_LEN], what[16];
   p = cmdsched_word(p, w, sizeof w);
-  char* stop;
-  long i = strtol(w, &stop, 10);
+  long i = cmdsched_index(s, w);
   p = cmdsched_word(p, what, sizeof what);
-  if (!w[0] || *stop || i < 0 || i >= s->n) {
+  if (i < 0) {
     cmdsched_say(out, size, "AFXERROR: Invalid command index.");
     return;
   }
@@ -292,12 +293,17 @@ static inline void cmdsched_edit_cmd(cmdsched* s, const char* p, char* out, size
     }
     cmdsched_entry x = cmdsched_take(s, (int)i);
     double v = strtod(w, NULL), length = x.high - x.low;
-    if (start) x.low = v, x.high = keep ? x.high : v + length;
-    else x.high = v, x.low = keep ? x.low : v - length;
+    if (start) {
+      x.low = v;
+      if (!keep) x.high = v + length;
+    } else {
+      x.high = v;
+      if (!keep) x.low = v - length;
+    }
     cmdsched_insert(s, &x); /* the index can change, as in HLAE */
     cmdsched_say(out, size, "ok");
   } else if (cmdsched_is(what, "epsilon")) {
-    p = cmdsched_word(p, w, sizeof w);
+    cmdsched_word(p, w, sizeof w);
     if (w[0]) e->eps = atoi(w) != 0, cmdsched_say(out, size, "ok");
     else cmdsched_say(out, size, "mirv_cmd edit cmd %ld epsilon 0|1 - Closed (1) or open (0) interval end.\nCurrent value: %d", i, e->eps);
   } else if (cmdsched_is(what, "cmd")) {
@@ -322,12 +328,12 @@ static inline void cmdsched_console(cmdsched* s, const char* line, char* out, si
   char sub[16], w[512] = "";
   out[0] = 0;
   const char* p = cmdsched_word(line, sub, sizeof sub);
-  int at_tick = cmdsched_is(sub, "addAtTick"), at_time = cmdsched_is(sub, "addAtTime");
-  if (at_tick || at_time || cmdsched_is(sub, "addTick") || cmdsched_is(sub, "add")) {
-    int time = at_time || cmdsched_is(sub, "add");
+  int given = cmdsched_is(sub, "addAtTick") || cmdsched_is(sub, "addAtTime");
+  int time = cmdsched_is(sub, "addAtTime") || cmdsched_is(sub, "add");
+  if (given || time || cmdsched_is(sub, "addTick")) {
     double at = time ? s->last_time : s->last_tick;
-    if (at_tick || at_time) p = cmdsched_word(p, w, sizeof w), at = strtod(w, NULL);
-    if (!(at_tick || at_time) || w[0]) {
+    if (given) p = cmdsched_word(p, w, sizeof w), at = strtod(w, NULL);
+    if (!given || w[0]) {
       cmdsched_say(out, size, cmdsched_add(s, time, at, at, 1, cmdsched_rest(p)) ? "ok" : "err too long or full");
       return;
     }
@@ -343,16 +349,20 @@ static inline void cmdsched_console(cmdsched* s, const char* line, char* out, si
   } else if (cmdsched_is(sub, "print") && !*cmdsched_rest(p)) {
     cmdsched_print(s, out, size);
     return;
-  } else if (cmdsched_is(sub, "remove") && (cmdsched_word(p, w, sizeof w), w[0])) {
-    long i = strtol(w, NULL, 10);
-    if (i >= 0 && i < s->n) cmdsched_take(s, (int)i), cmdsched_say(out, size, "ok");
-    else cmdsched_say(out, size, "AFXERROR: Invalid command index.");
-    return;
+  } else if (cmdsched_is(sub, "remove")) {
+    cmdsched_word(p, w, sizeof w);
+    if (w[0]) {
+      long i = cmdsched_index(s, w);
+      if (i >= 0) cmdsched_take(s, (int)i), cmdsched_say(out, size, "ok");
+      else cmdsched_say(out, size, "AFXERROR: Invalid command index.");
+      return;
+    }
   } else if (cmdsched_is(sub, "save") || cmdsched_is(sub, "load")) {
     p = cmdsched_word(p, w, sizeof w);
     if (w[0] && !*cmdsched_rest(p)) {
-      int r = cmdsched_is(sub, "save") ? cmdsched_save(s, w) : cmdsched_load(s, w);
-      cmdsched_say(out, size, "%s command system: %s.", cmdsched_is(sub, "save") ? "Saving" : "Loading",
+      int save = cmdsched_is(sub, "save");
+      int r = save ? cmdsched_save(s, w) : cmdsched_load(s, w);
+      cmdsched_say(out, size, "%s command system: %s.", save ? "Saving" : "Loading",
                    r > 0 ? "OK" : r < 0 ? "ERROR (curves and formatted commands are not ported)" : "ERROR");
       return;
     }
@@ -367,10 +377,9 @@ static inline void cmdsched_console(cmdsched* s, const char* line, char* out, si
     }
     if (start || start_time || start_tick) {
       /* As in HLAE: without a value, startTime is just after the last frame's time, startTick its tick. */
-      double time = start_time && at[0] ? strtod(at, NULL) : start ? s->last_time : nextafter(s->last_time, s->last_time + 1.0);
-      double tick = start_tick && at[0] ? strtod(at, NULL) : s->last_tick;
-      if (!start_tick) cmdsched_shift(s, 1, time);
-      if (!start_time) cmdsched_shift(s, 0, tick);
+      if (start) cmdsched_shift(s, 1, s->last_time), cmdsched_shift(s, 0, s->last_tick);
+      else if (start_time) cmdsched_shift(s, 1, at[0] ? strtod(at, NULL) : nextafter(s->last_time, INFINITY));
+      else cmdsched_shift(s, 0, at[0] ? strtod(at, NULL) : s->last_tick);
       cmdsched_say(out, size, "ok");
       return;
     }

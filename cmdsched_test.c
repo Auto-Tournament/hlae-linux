@@ -72,6 +72,7 @@ int main(void) {
                  "Command system is enabled (mirv_cmd enabled is 1)."));
   assert(!strcmp(con(&s, "remove 4"), "ok") && s.n == 6 && !strcmp(s.e[4].cmd, "t1"));
   assert(!strcmp(con(&s, "remove 9"), "AFXERROR: Invalid command index.") && s.n == 6);
+  assert(!strcmp(con(&s, "remove x"), "AFXERROR: Invalid command index.") && s.n == 6);
 
   /* edit startTick / startTime move every command of that kind, so the first starts there. */
   assert(!strcmp(con(&s, "edit startTick 1000"), "ok"));
