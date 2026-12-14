@@ -134,39 +134,27 @@ static inline const char* cmdsched_find(const char* from, const char* to, const 
   return p && p < to ? p : NULL;
 }
 
-/* XML text [from, to) into `out` with entities decoded (rapidxml's set) and surrounding space trimmed. */
+/* XML text [from, to) into `out` with the named entities decoded and surrounding space trimmed. 0 on a numeric
+   reference such as &#65;: HLAE decodes those, so keeping one as text would run the wrong command. */
 static inline int cmdsched_xml_value(const char* from, const char* to, char* out, size_t size) {
   while (from < to && isspace((unsigned char)*from)) ++from;
   while (to > from && isspace((unsigned char)to[-1])) --to;
   size_t k = 0;
   while (from < to) {
-    unsigned long c = (unsigned char)*from++;
+    char c = *from++;
     if (c == '&') {
+      if (*from == '#') return 0;
       static const char* const names[] = {"amp;", "lt;", "gt;", "quot;", "apos;"};
-      static const char chars[] = "&<>\"'";
-      if (*from == '#') {
-        char* stop;
-        unsigned long v = from[1] == 'x' ? strtoul(from + 2, &stop, 16) : strtoul(from + 1, &stop, 10);
-        if (*stop == ';' && stop < to && v && v < 0x110000) c = v, from = stop + 1;
-      } else
-        for (int i = 0; i < 5; ++i) {
-          size_t n = strlen(names[i]);
-          if (from + n <= to && !strncmp(from, names[i], n)) {
-            c = (unsigned char)chars[i], from += n;
-            break;
-          }
+      for (int i = 0; i < 5; ++i) {
+        size_t n = strlen(names[i]);
+        if (from + n <= to && !strncmp(from, names[i], n)) {
+          c = "&<>\"'"[i], from += n;
+          break;
         }
+      }
     }
-    /* UTF-8 for numeric references, as rapidxml does. */
-    char enc[4];
-    size_t len = c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
-    if (len == 1) enc[0] = (char)c;
-    else {
-      for (size_t i = len - 1; i > 0; --i) enc[i] = (char)(0x80 | (c & 0x3F)), c >>= 6;
-      enc[0] = (char)((len == 2 ? 0xC0 : len == 3 ? 0xE0 : 0xF0) | c);
-    }
-    if (k + len >= size) return 0;
-    memcpy(out + k, enc, len), k += len;
+    if (k + 1 >= size) return 0;
+    out[k++] = c;
   }
   out[k] = 0;
   return 1;
@@ -240,6 +228,21 @@ static inline const char* cmdsched_word(const char* p, char* w, size_t size) {
   return p;
 }
 
+/* The rest of a console line as HLAE stores a command: its words, unquoted, joined by single spaces. 0 if too long. */
+static inline int cmdsched_join(const char* p, char* out, size_t size) {
+  char w[CMDSCHED_LEN + 1]; /* one over, so a cut word cannot fit */
+  size_t k = 0;
+  out[0] = 0;
+  while (*(p = cmdsched_rest(p))) {
+    p = cmdsched_word(p, w, sizeof w);
+    size_t n = strlen(w);
+    if (k + (k > 0) + n >= size) return 0;
+    if (k) out[k++] = ' ';
+    memcpy(out + k, w, n + 1), k += n;
+  }
+  return 1;
+}
+
 /* A command's index from the console, or -1. */
 static inline long cmdsched_index(const cmdsched* s, const char* w) {
   char* stop;
@@ -304,13 +307,17 @@ static inline void cmdsched_edit_cmd(cmdsched* s, const char* p, char* out, size
     cmdsched_say(out, size, "ok");
   } else if (cmdsched_is(what, "epsilon")) {
     cmdsched_word(p, w, sizeof w);
-    if (w[0]) e->eps = atoi(w) != 0, cmdsched_say(out, size, "ok");
-    else cmdsched_say(out, size, "mirv_cmd edit cmd %ld epsilon 0|1 - Closed (1) or open (0) interval end.\nCurrent value: %d", i, e->eps);
+    if (w[0]) {
+      cmdsched_entry x = cmdsched_take(s, (int)i);
+      x.eps = atoi(w) != 0;
+      cmdsched_insert(s, &x); /* last among equal start and end, as HLAE re-inserts it */
+      cmdsched_say(out, size, "ok");
+    } else cmdsched_say(out, size, "mirv_cmd edit cmd %ld epsilon 0|1 - Closed (1) or open (0) interval end.\nCurrent value: %d", i, e->eps);
   } else if (cmdsched_is(what, "cmd")) {
-    p = cmdsched_rest(p);
-    if (!*p) cmdsched_say(out, size, "mirv_cmd edit cmd %ld cmd <command> - Set the command.\nCurrent value: %s", i, e->cmd);
-    else if (strlen(p) >= CMDSCHED_LEN) cmdsched_say(out, size, "err too long");
-    else memcpy(e->cmd, p, strlen(p) + 1), cmdsched_say(out, size, "ok");
+    char cmd[CMDSCHED_LEN];
+    if (!*cmdsched_rest(p)) cmdsched_say(out, size, "mirv_cmd edit cmd %ld cmd <command> - Set the command.\nCurrent value: %s", i, e->cmd);
+    else if (!cmdsched_join(p, cmd, sizeof cmd)) cmdsched_say(out, size, "err too long");
+    else memcpy(e->cmd, cmd, sizeof cmd), cmdsched_say(out, size, "ok");
   } else if (cmdsched_is(what, "formated") || cmdsched_is(what, "curves")) {
     cmdsched_say(out, size, "AFXERROR: curves and formatted commands are not ported.");
   } else {
@@ -334,7 +341,8 @@ static inline void cmdsched_console(cmdsched* s, const char* line, char* out, si
     double at = time ? s->last_time : s->last_tick;
     if (given) p = cmdsched_word(p, w, sizeof w), at = strtod(w, NULL);
     if (!given || w[0]) {
-      cmdsched_say(out, size, cmdsched_add(s, time, at, at, 1, cmdsched_rest(p)) ? "ok" : "err too long or full");
+      char cmd[CMDSCHED_LEN];
+      cmdsched_say(out, size, cmdsched_join(p, cmd, sizeof cmd) && cmdsched_add(s, time, at, at, 1, cmd) ? "ok" : "err too long or full");
       return;
     }
   } else if (cmdsched_is(sub, "enabled")) {

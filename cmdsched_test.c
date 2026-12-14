@@ -88,15 +88,19 @@ int main(void) {
   assert(!strcmp(con(&s, "edit cmd 3 end noAuto 5100"), "ok") && s.e[3].low == 5000 && s.e[3].high == 5100);
   assert(!strcmp(con(&s, "edit cmd 3 end 5200"), "ok") && s.e[3].low == 5100 && s.e[3].high == 5200);
   assert(!strcmp(con(&s, "edit cmd 3 epsilon 0"), "ok") && !s.e[3].eps);
-  assert(!strcmp(con(&s, "edit cmd 3 cmd echo \"a b\""), "ok") && !strcmp(s.e[3].cmd, "echo \"a b\""));
+  assert(!strcmp(con(&s, "edit cmd 3 cmd echo \"a b\""), "ok") && !strcmp(s.e[3].cmd, "echo a b")); /* HLAE joins the words */
   assert(!strcmp(con(&s, "edit cmd 3 epsilon"), "mirv_cmd edit cmd 3 epsilon 0|1 - Closed (1) or open (0) interval end.\nCurrent value: 0"));
   assert(!strncmp(con(&s, "edit cmd 3 curves print"), "AFXERROR: curves", 16));
+  /* A quoted command keeps its `;` as one command; epsilon re-inserts it last among equal intervals, as HLAE does. */
+  static cmdsched t = {.last_tick = -1, .last_time = -1};
+  assert(!strcmp(con(&t, "addAtTick 9 x"), "ok") && !strcmp(con(&t, "addAtTick 9 \"echo a; echo b\""), "ok"));
+  assert(!strcmp(con(&t, "edit cmd 0 epsilon 0"), "ok") && !strcmp(t.e[0].cmd, "echo a; echo b") && !strcmp(t.e[1].cmd, "x") && !t.e[1].eps);
   assert(!strcmp(con(&s, "edit cmd 7 start 1"), "AFXERROR: Invalid command index."));
 
   /* A range runs on every frame that overlaps it; with epsilon 0 its end is open. */
   frame(&s, 5000, 30);
-  assert(!strcmp(frame(&s, 5150, 30), "echo \"a b\""));
-  assert(!strcmp(frame(&s, 5200, 30), "echo \"a b\""));
+  assert(!strcmp(frame(&s, 5150, 30), "echo a b"));
+  assert(!strcmp(frame(&s, 5200, 30), "echo a b"));
   assert(!strcmp(frame(&s, 5201, 30), ""));
 
   /* HLAE XML: a round trip keeps order, ranges, epsilon and markup in commands; numbers to 6 decimals (%f), as in HLAE. */
@@ -116,13 +120,13 @@ int main(void) {
   write_file(path,
              "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<commandSystem>\n\t<commands>\n"
              "\t\t<c tick=\"64.000000\">\n\t\t\t<body>mirv_streams record start</body>\n\t\t</c>\n"
-             "\t\t<c tick=\"10.000000\" end=\"20.000000\" epsilon=\"0\">\n\t\t\t<body>echo &quot;x&quot; &#65;&#x42;&#233;</body>\n\t\t</c>\n"
+             "\t\t<c tick=\"10.000000\" end=\"20.000000\" epsilon=\"0\">\n\t\t\t<body>echo &quot;x&quot;</body>\n\t\t</c>\n"
              "\t\t<c t=\"1.500000\" epsilon=\"1\">\n\t\t\t<body>host_timescale 1</body>\n\t\t</c>\n"
              "\t\t<c tick=\"5\">echo legacy</c>\n"
              "\t</commands>\n</commandSystem>\n");
   assert(!strcmp(con(&back, line), "Loading command system: OK.") && back.n == 4);
   assert(!strcmp(back.e[0].cmd, "echo legacy") && back.e[0].low == 5);
-  assert(!strcmp(back.e[1].cmd, "echo \"x\" AB\xc3\xa9") && back.e[1].high == 20 && !back.e[1].eps);
+  assert(!strcmp(back.e[1].cmd, "echo \"x\"") && back.e[1].high == 20 && !back.e[1].eps);
   assert(!strcmp(back.e[2].cmd, "mirv_streams record start") && back.e[2].eps);
   assert(back.e[3].time && back.e[3].low == 1.5 && back.e[3].eps && !strcmp(back.e[3].cmd, "host_timescale 1"));
 
@@ -131,6 +135,8 @@ int main(void) {
              "<commandSystem><commands><c tick=\"1\" end=\"9\" formated=\"1\"><curve><p t=\"0\" v=\"1\"/></curve>"
              "<body>fov {0}</body></c></commands></commandSystem>");
   assert(!strcmp(con(&back, line), "Loading command system: ERROR (curves and formatted commands are not ported).") && back.n == 4);
+  write_file(path, "<commandSystem><commands><c tick=\"1\"><body>echo &#65;</body></c></commands></commandSystem>");
+  assert(!strcmp(con(&back, line), "Loading command system: ERROR.") && back.n == 4);
   write_file(path, "<commandSystem><commands><c tick=\"1\"><body>unclosed</c></commands></commandSystem>");
   assert(!strcmp(con(&back, line), "Loading command system: ERROR.") && back.n == 4);
   remove(path);

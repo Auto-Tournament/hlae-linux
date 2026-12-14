@@ -142,16 +142,23 @@ static void handle(const char* buf, char* out, size_t outlen) {
   }
 }
 
+/* Room for `mirv_cmd print` with every command at full length. */
+#define OUT_SIZE (CMDSCHED_MAX * (CMDSCHED_LEN + 64))
+
 static void poll_commands(void) {
-  char buf[512], out[8192];
+  static char out[OUT_SIZE];
+  char buf[512];
   for (;;) {
     struct sockaddr_in from;
     socklen_t flen = sizeof from;
     ssize_t n = recvfrom(g_sock, buf, sizeof buf - 1, MSG_DONTWAIT, (struct sockaddr*)&from, &flen);
     if (n <= 0) return;
+    while (n && isspace((unsigned char)buf[n - 1])) --n; /* `echo cmd | nc -u` sends a newline */
     buf[n] = 0;
     handle(buf, out, sizeof out);
-    if (out[0]) sendto(g_sock, out, strlen(out), 0, (struct sockaddr*)&from, flen);
+    size_t len = strlen(out);
+    if (len > 65507) memcpy(out + 65504, "...", 4), len = 65507; /* the most one UDP datagram holds */
+    if (len) sendto(g_sock, out, len, 0, (struct sockaddr*)&from, flen);
   }
 }
 
@@ -175,7 +182,8 @@ static void (*g_msg)(const char*, ...);
 static void console_line(const char* args, const char* name, const char* as) {
   const char* line = memmem(args, 1024, name, strlen(name));
   if (!line) return;
-  char buf[512], out[8192];
+  static char out[OUT_SIZE];
+  char buf[512];
   snprintf(buf, sizeof buf, "%s%s", as, line + strlen(name));
   size_t n = strlen(buf);
   while (n && (buf[n - 1] == ' ' || buf[n - 1] == '\n')) buf[--n] = 0;
