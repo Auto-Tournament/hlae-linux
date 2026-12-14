@@ -23,6 +23,7 @@ Source: https://github.com/advancedfx/advancedfx, MIT (see THIRD_PARTY.md).
 ## Order
 
 1. **Console commands in the game.** Started (2026-11-16): `mirv_campath` is registered through `ICvar::RegisterConCommand` (slot 42) and shares the UDP handler. The next `mirv_*` commands reuse `console_cmd`.
+   `mirv_cmd` (2026-12-14): `addAtTick`, `enabled`, `clear` and `print` from `shared/CommandSystem.cpp`, in `cmdsched.h`, on the demo tick from `GetDemoFile()->GetDemoTick()`. Still to come: `addAtTime`, `edit`, `remove`, `load` and `save`.
    Register `mirv_*` commands with the
    engine's `ICvar`, so everything below runs from the console, cfgs and binds,
    as well as from our UDP port.

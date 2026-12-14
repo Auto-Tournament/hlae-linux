@@ -14,7 +14,8 @@
  *   campath enable 0|1 | clear | print | save <file> | load <file>   HLAE's mirv_campath (campath.h)
  *   fly [fwd right up pitch yaw]                  free camera from the view on screen; rates in units/s and deg/s
  *   glow on|off | glow RRGGBB RRGGBB              x-ray outlines on or off, or their T and CT colours
- * The campath commands are also the console command mirv_campath, as in HLAE.
+ *   cmd addAtTick <tick> <command> | enabled 0|1 | clear | print   HLAE's mirv_cmd (cmdsched.h)
+ * The campath and cmd commands are also the console commands mirv_campath and mirv_cmd, as in HLAE.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -32,6 +33,7 @@
 #include <unistd.h>
 
 #include "campath.h"
+#include "cmdsched.h"
 
 /* CViewSetup fields, as HLAE reads them (same on Linux). */
 enum { OFF_FOV = 0x498, OFF_ORIGIN = 0x4a0, OFF_ANGLES = 0x4b8 };
@@ -59,6 +61,8 @@ static campath g_cp;
 static int g_cp_on;
 static campath_view g_seen;  /* the game's own view this frame (where `fly` starts) */
 static campath_view g_shown; /* what's on screen this frame, ours or the game's, for `campath add` */
+static cmdsched g_cmds;
+static char g_due[CMDSCHED_MAX * CMDSCHED_LEN + 1]; /* this frame's due commands */
 
 static double now(void) {
   struct timespec ts;
@@ -127,6 +131,21 @@ static void handle(const char* buf, char* out, size_t outlen) {
     } else {
       snprintf(out, outlen, "usage: campath add [t x y z pitch yaw roll fov] | start | enable 0|1 | clear | print | save <file> | load <file>");
     }
+  } else if (!strncmp(buf, "cmd", 3) && (buf[3] == ' ' || !buf[3])) {
+    double tick;
+    int at = 0, on;
+    snprintf(out, outlen, "ok");
+    if (sscanf(buf, "cmd addAtTick %lf %n", &tick, &at) == 1 && at && buf[at]) {
+      if (!cmdsched_add(&g_cmds, tick, buf + at)) snprintf(out, outlen, "err full or too long");
+    } else if (sscanf(buf, "cmd enabled %d", &on) == 1) {
+      g_cmds.off = !on;
+    } else if (!strcmp(buf, "cmd clear")) {
+      g_cmds.n = 0;
+    } else if (!strcmp(buf, "cmd print")) {
+      snprintf(out, outlen, "cmd %d commands, %s, last tick %.0f", g_cmds.n, g_cmds.off ? "off" : "on", g_cmds.last);
+    } else {
+      snprintf(out, outlen, "usage: cmd addAtTick <tick> <command> | enabled 0|1 | clear | print");
+    }
   } else if (!strncmp(buf, "exec ", 5)) {
     size_t have = strlen(g_exec), add = strlen(buf + 5);
     if (have + add + 2 < sizeof g_exec) {
@@ -164,22 +183,35 @@ typedef struct {
 
 static void (*g_msg)(const char*, ...);
 
-/* CCommand keeps the whole line in an inline buffer: find it by the command's own name. */
-static void on_mirv_campath(void* self, void* ctx, const char* args) {
-  (void)self, (void)ctx;
-  const char* line = memmem(args, 1024, "mirv_campath", 12);
+/* CCommand keeps the whole line in an inline buffer: find it by the command's own name, then handle it
+   as the UDP command `as`. */
+static void console_line(const char* args, const char* name, const char* as) {
+  const char* line = memmem(args, 1024, name, strlen(name));
   if (!line) return;
   char buf[512], out[200];
-  snprintf(buf, sizeof buf, "campath%s", line + 12);
+  snprintf(buf, sizeof buf, "%s%s", as, line + strlen(name));
   size_t n = strlen(buf);
   while (n && (buf[n - 1] == ' ' || buf[n - 1] == '\n')) buf[--n] = 0;
   handle(buf, out, sizeof out);
   if (out[0] && g_msg) g_msg("%s\n", out);
 }
 
+static void on_mirv_campath(void* self, void* ctx, const char* args) {
+  (void)self, (void)ctx;
+  console_line(args, "mirv_campath", "campath");
+}
+
+static void on_mirv_cmd(void* self, void* ctx, const char* args) {
+  (void)self, (void)ctx;
+  console_line(args, "mirv_cmd", "cmd");
+}
+
 static void* g_campath_vtable[] = {(void*)on_mirv_campath};
 static struct { void** vtable; } g_campath_cb = {g_campath_vtable};
 static console_cmd g_campath_cmd = {"mirv_campath", "HLAE's campath on Linux. mirv_campath for usage.", 0, &g_campath_cb, 0x0101, 0, 1, 0};
+static void* g_cmd_vtable[] = {(void*)on_mirv_cmd};
+static struct { void** vtable; } g_cmd_cb = {g_cmd_vtable};
+static console_cmd g_cmd_cmd = {"mirv_cmd", "HLAE's mirv_cmd on Linux: commands at demo ticks. mirv_cmd for usage.", 0, &g_cmd_cb, 0x0101, 0, 1, 0};
 
 static void register_commands(void) {
   void* tier0 = dlopen("libtier0.so", RTLD_NOW | RTLD_NOLOAD);
@@ -190,7 +222,8 @@ static void register_commands(void) {
   if (!cvar) return;
   size_t (*reg)(void*, console_cmd*, int64_t) = (*(size_t (***)(void*, console_cmd*, int64_t))cvar)[42];
   size_t id = reg(cvar, &g_campath_cmd, 0);
-  if (g_msg) g_msg("liboacam: mirv_campath registered (%zu)\n", id);
+  size_t cmd_id = reg(cvar, &g_cmd_cmd, 0);
+  if (g_msg) g_msg("liboacam: mirv_campath (%zu) and mirv_cmd (%zu) registered\n", id, cmd_id);
 }
 
 static double ease(double t) { return t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t); }
@@ -253,9 +286,13 @@ static int on_setup_view(unsigned char* setup) {
     g_shown = (campath_view){o[0], o[1], o[2], r[0], r[1], r[2], *(const float*)(setup + OFF_FOV)};
   }
   void* engine = *g_engine_slot;
+  /* ISource2EngineToClient::ExecuteClientCmd, slot 51 (HLAE's cdll_int.h); IsPlayingDemo is 42. */
+  void (*execute)(void*, int, const char*, int, double, uint64_t) = (*(void (***)(void*, int, const char*, int, double, uint64_t))engine)[51];
+  /* ISource2EngineToClient::GetDemoFile is slot 69, IDemoFile::GetDemoTick slot 3 (HLAE's MirvTime). */
+  void* demo = (*(void* (***)(void*))engine)[69](engine);
+  if (demo && cmdsched_due(&g_cmds, (*(int (***)(void*))demo)[3](demo), g_due, sizeof g_due))
+    for (const char* c = g_due; *c; c += strlen(c) + 1) execute(engine, 0, c, 1, NAN, 0);
   if (g_exec[0]) {
-    /* ISource2EngineToClient::ExecuteClientCmd, slot 51 (HLAE's cdll_int.h); IsPlayingDemo is 42. */
-    void (*execute)(void*, int, const char*, int, double, uint64_t) = (*(void (***)(void*, int, const char*, int, double, uint64_t))engine)[51];
     execute(engine, 0, g_exec, 1, NAN, 0);
     g_exec[0] = 0;
   }
