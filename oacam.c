@@ -11,7 +11,7 @@
  *   exec <console commands>                       run them in the game, as the console would
  *   time                                          answers "time <curtime>": the game time on screen
  *   campath add [t x y z pitch yaw roll fov]      a key (no numbers: the view on screen, at the game time)
- *   campath enable 0|1 | clear | print | save <file> | load <file>   HLAE's mirv_campath (campath.h)
+ *   campath enabled 0|1 | edit start [abs <t>|delta+<s>|delta-<s>] | clear | print | save|load <file>   HLAE's mirv_campath (campath.h)
  *   fly [fwd right up pitch yaw]                  free camera from the view on screen; rates in units/s and deg/s
  *   glow on|off | glow RRGGBB RRGGBB              x-ray outlines on or off, or their T and CT colours
  *   cmd addAtTick|addAtTime|addTick|add|edit|remove|enabled|clear|print|load|save ...   HLAE's mirv_cmd (cmdsched.h)
@@ -105,32 +105,8 @@ static void handle(const char* buf, char* out, size_t outlen) {
     g_mode = 0;
   } else if (!strncmp(buf, "time", 4)) {
     snprintf(out, outlen, "time %.4f", (double)g_curtime);
-  } else if (!strncmp(buf, "campath", 7)) {
-    char file[400];
-    campath_view v = g_shown;
-    double t = g_curtime;
-    int on;
-    snprintf(out, outlen, "ok");
-    if (sscanf(buf, "campath add %lf %lf %lf %lf %lf %lf %lf %lf", &t, &v.x, &v.y, &v.z, &v.pitch, &v.yaw, &v.roll, &v.fov) == 8 ||
-        !strcmp(buf, "campath add")) {
-      if (!campath_add(&g_cp, t, &v)) snprintf(out, outlen, "err full");
-    } else if (sscanf(buf, "campath enable %d", &on) == 1) {
-      g_cp_on = on != 0;
-    } else if (!strcmp(buf, "campath start")) {
-      /* HLAE's `mirv_campath edit start`: the path moves to begin at the game time now. */
-      if (g_cp.n) campath_shift(&g_cp, g_curtime - g_cp.k[0].t);
-    } else if (!strcmp(buf, "campath clear")) {
-      g_cp.n = 0;
-    } else if (!strcmp(buf, "campath print")) {
-      snprintf(out, outlen, "campath %d keys, %.3f-%.3f, %s", g_cp.n, g_cp.n ? g_cp.k[0].t : 0, g_cp.n ? g_cp.k[g_cp.n - 1].t : 0,
-               g_cp_on ? "on" : "off");
-    } else if (sscanf(buf, "campath save %399[^\n]", file) == 1) {
-      if (!campath_save(&g_cp, file)) snprintf(out, outlen, "err save");
-    } else if (sscanf(buf, "campath load %399[^\n]", file) == 1) {
-      if (!campath_load(&g_cp, file)) snprintf(out, outlen, "err load");
-    } else {
-      snprintf(out, outlen, "usage: campath add [t x y z pitch yaw roll fov] | start | enable 0|1 | clear | print | save <file> | load <file>");
-    }
+  } else if (!strncmp(buf, "campath", 7) && (buf[7] == ' ' || !buf[7])) {
+    campath_console(&g_cp, &g_cp_on, g_curtime, &g_shown, buf + 7, out, outlen);
   } else if (!strncmp(buf, "cmd", 3) && (buf[3] == ' ' || !buf[3])) {
     cmdsched_console(&g_cmds, buf + 3, out, outlen);
   } else if (!strncmp(buf, "exec ", 5)) {

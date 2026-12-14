@@ -69,7 +69,8 @@ echo "cam 0 0 128 10 90 90" | nc -u -w0 127.0.0.1 27999
 | `exec <console commands>` | Run them in the game, as the console would |
 | `time` | Replies `time <curtime>`, the game time on screen |
 | `campath add [t x y z pitch yaw roll fov]` | Add a key; with no numbers, the view on screen at the current game time |
-| `campath enable 0\|1`, `clear`, `print`, `save <file>`, `load <file>` | HLAE's `mirv_campath` |
+| `campath enabled 0\|1`, `clear`, `print`, `save <file>`, `load <file>` | HLAE's `mirv_campath`; a file name can be quoted |
+| `campath edit start` (or the older `campath start`), `edit start abs <time>`, `edit start delta+<secs>` or `delta-<secs>` | Move the path to start now, at that time, or by that many seconds |
 | `glow on\|off`, `glow RRGGBB RRGGBB` | X-ray outlines on or off, or their T and CT colours |
 | `cmd addAtTick <tick> <command>`, `addAtTime <time> <command>` | Run a console command when the demo passes that tick, or the game that time, as HLAE's `mirv_cmd` |
 | `cmd addTick <command>`, `add <command>` | The same, at the tick or time on screen |

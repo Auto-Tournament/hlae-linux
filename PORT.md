@@ -30,6 +30,7 @@ Source: https://github.com/advancedfx/advancedfx, MIT (see THIRD_PARTY.md).
    engine's `ICvar`, so everything below runs from the console, cfgs and binds,
    as well as from our UDP port.
 2. **mirv_campath.** Done (2026-11-16): `campath.h`, driven over the UDP port (`campath add/enable/clear/print/save/load`), HLAE's XML. Rotation is squad, HLAE's default sCubic.
+   HLAE's words (2026-12-14): `campath_console` takes `enabled`, `edit start [abs <t> | delta±<s>]` and quoted file names, as cfgs and `mirv_cmd` schedules send them. Still to port: `draw`, `remove`, `select`, `offset`, `hold` and the other `edit`s.
    `shared/CamPath.cpp` and `shared/MirvCampath.cpp`: keyframes,
    cubic interpolation, save and load. It's plain C++ and ports almost as is. It
    plugs into the SetUpView override we already have.
