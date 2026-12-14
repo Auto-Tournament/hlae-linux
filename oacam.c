@@ -1,0 +1,402 @@
+/* Copyright (c) 2026 Sivert Gullberg Hansen. MIT licence: see LICENSE.
+ * Portions ported from HLAE (advancedfx), MIT licence: see THIRD_PARTY.md.
+ *
+ * Camera for Linux CS2: an LD_PRELOAD library that takes over the spectator's view.
+ * Like HLAE's AfxHookSource2, it replaces the engine->IsPlayingDemo() call inside
+ * CViewRender::SetUpView with a call to us, and rewrites the CViewSetup's origin, angles and FOV.
+ * Commands arrive as text on UDP 127.0.0.1:27999 (port: OACAM_PORT):
+ *   cam x y z pitch yaw fov                       hold this view
+ *   path secs x1 y1 z1 p1 y1 f1 x2 y2 z2 p2 y2 f2  ease from one view to the other
+ *   off                                           give the view back to the game
+ *   exec <console commands>                       run them in the game, as the console would
+ *   time                                          answers "time <curtime>": the game time on screen
+ *   campath add [t x y z pitch yaw roll fov]      a key (no numbers: the view on screen, at the game time)
+ *   campath enable 0|1 | clear | print | save <file> | load <file>   HLAE's mirv_campath (campath.h)
+ *   fly [fwd right up pitch yaw]                  free camera from the view on screen; rates in units/s and deg/s
+ *   glow on|off | glow RRGGBB RRGGBB              x-ray outlines on or off, or their T and CT colours
+ * The campath commands are also the console command mirv_campath, as in HLAE.
+ */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <link.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "campath.h"
+
+/* CViewSetup fields, as HLAE reads them (same on Linux). */
+enum { OFF_FOV = 0x498, OFF_ORIGIN = 0x4a0, OFF_ANGLES = 0x4b8 };
+
+/* lea rax,[rip+engine]; mov rdi,[rax]; mov rax,[rdi]; call [rax+0x150]; test al,al; je;
+   then the cl_demoviewoverride read: mov rax,[rip+cvar]; pxor xmm1,xmm1; movss xmm0,[rax+0x58] */
+static const char PATTERN[] = "48 8d 05 ?? ?? ?? ?? 48 8b 38 48 8b 07 ff 90 50 01 00 00 84 c0 74 ?? 48 8b 05 ?? ?? ?? ?? 66 0f ef c9 f3 0f 10 40 58";
+static volatile int g_glow_on = 1;
+static volatile uint32_t g_glow_t = 0x482AC0u;  /* #c02a48, T outline */
+static volatile uint32_t g_glow_ct = 0xC05448u; /* #4854c0, CT outline */
+
+static void** g_engine_slot; /* where the client keeps the engine interface pointer */
+static int g_sock = -1;
+
+typedef struct { double v[6]; } view_t; /* x y z pitch yaw fov */
+static int g_mode;                       /* 0 off, 1 hold, 2 path, 3 fly */
+static double g_fly_rate[5];             /* forward right up (units/s), pitch yaw (deg/s) */
+static double g_fly_at;
+static view_t g_a, g_b;
+static double g_t0, g_secs;
+static char g_exec[1024]; /* commands waiting for the game thread */
+static void** g_globals_slot; /* where the client keeps its CGlobalVars pointer */
+static volatile float g_curtime = -1;
+static campath g_cp;
+static int g_cp_on;
+static campath_view g_seen;  /* the game's own view this frame (where `fly` starts) */
+static campath_view g_shown; /* what's on screen this frame, ours or the game's, for `campath add` */
+
+static double now(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+/* One command, from the UDP port or the console. A reply, if any, goes in `out` ("" = none). */
+static void handle(const char* buf, char* out, size_t outlen) {
+  out[0] = 0;
+  double a[13];
+  if (sscanf(buf, "cam %lf %lf %lf %lf %lf %lf", &a[0], &a[1], &a[2], &a[3], &a[4], &a[5]) == 6) {
+    memcpy(g_a.v, a, sizeof g_a.v);
+    g_mode = 1;
+  } else if (sscanf(buf, "path %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf", &a[0], &a[1], &a[2], &a[3], &a[4], &a[5], &a[6],
+                    &a[7], &a[8], &a[9], &a[10], &a[11], &a[12]) == 13) {
+    g_secs = a[0] > 0.05 ? a[0] : 0.05;
+    memcpy(g_a.v, a + 1, sizeof g_a.v);
+    memcpy(g_b.v, a + 7, sizeof g_b.v);
+    g_t0 = now();
+    g_mode = 2;
+  } else if (!strncmp(buf, "glow", 4)) {
+    unsigned t, ct;
+    if (!strcmp(buf, "glow off")) g_glow_on = 0;
+    else if (!strcmp(buf, "glow on")) g_glow_on = 1;
+    else if (sscanf(buf, "glow %6x %6x", &t, &ct) == 2) /* RRGGBB for T, then CT */
+      g_glow_t = ((t & 0xFF) << 16) | (t & 0xFF00) | (t >> 16), g_glow_ct = ((ct & 0xFF) << 16) | (ct & 0xFF00) | (ct >> 16), g_glow_on = 1;
+  } else if (!strncmp(buf, "fly", 3)) {
+    /* Start where the viewer already is; afterwards only the rates change. */
+    if (g_mode != 3) {
+      g_a.v[0] = g_shown.x, g_a.v[1] = g_shown.y, g_a.v[2] = g_shown.z;
+      g_a.v[3] = g_shown.pitch, g_a.v[4] = g_shown.yaw, g_a.v[5] = g_shown.fov;
+      g_fly_at = now();
+      g_mode = 3;
+    }
+    double r[5];
+    if (sscanf(buf, "fly %lf %lf %lf %lf %lf", &r[0], &r[1], &r[2], &r[3], &r[4]) == 5) memcpy(g_fly_rate, r, sizeof r);
+  } else if (!strncmp(buf, "off", 3)) {
+    memset(g_fly_rate, 0, sizeof g_fly_rate);
+    g_mode = 0;
+  } else if (!strncmp(buf, "time", 4)) {
+    snprintf(out, outlen, "time %.4f", (double)g_curtime);
+  } else if (!strncmp(buf, "campath", 7)) {
+    char file[400];
+    campath_view v = g_shown;
+    double t = g_curtime;
+    int on;
+    snprintf(out, outlen, "ok");
+    if (sscanf(buf, "campath add %lf %lf %lf %lf %lf %lf %lf %lf", &t, &v.x, &v.y, &v.z, &v.pitch, &v.yaw, &v.roll, &v.fov) == 8 ||
+        !strcmp(buf, "campath add")) {
+      if (!campath_add(&g_cp, t, &v)) snprintf(out, outlen, "err full");
+    } else if (sscanf(buf, "campath enable %d", &on) == 1) {
+      g_cp_on = on != 0;
+    } else if (!strcmp(buf, "campath start")) {
+      /* HLAE's `mirv_campath edit start`: the path moves to begin at the game time now. */
+      if (g_cp.n) campath_shift(&g_cp, g_curtime - g_cp.k[0].t);
+    } else if (!strcmp(buf, "campath clear")) {
+      g_cp.n = 0;
+    } else if (!strcmp(buf, "campath print")) {
+      snprintf(out, outlen, "campath %d keys, %.3f-%.3f, %s", g_cp.n, g_cp.n ? g_cp.k[0].t : 0, g_cp.n ? g_cp.k[g_cp.n - 1].t : 0,
+               g_cp_on ? "on" : "off");
+    } else if (sscanf(buf, "campath save %399[^\n]", file) == 1) {
+      if (!campath_save(&g_cp, file)) snprintf(out, outlen, "err save");
+    } else if (sscanf(buf, "campath load %399[^\n]", file) == 1) {
+      if (!campath_load(&g_cp, file)) snprintf(out, outlen, "err load");
+    } else {
+      snprintf(out, outlen, "usage: campath add [t x y z pitch yaw roll fov] | start | enable 0|1 | clear | print | save <file> | load <file>");
+    }
+  } else if (!strncmp(buf, "exec ", 5)) {
+    size_t have = strlen(g_exec), add = strlen(buf + 5);
+    if (have + add + 2 < sizeof g_exec) {
+      if (have) g_exec[have++] = ';';
+      memcpy(g_exec + have, buf + 5, add + 1);
+    }
+  }
+}
+
+static void poll_commands(void) {
+  char buf[512], out[200];
+  for (;;) {
+    struct sockaddr_in from;
+    socklen_t flen = sizeof from;
+    ssize_t n = recvfrom(g_sock, buf, sizeof buf - 1, MSG_DONTWAIT, (struct sockaddr*)&from, &flen);
+    if (n <= 0) return;
+    buf[n] = 0;
+    handle(buf, out, sizeof out);
+    if (out[0]) sendto(g_sock, out, strlen(out), 0, (struct sockaddr*)&from, flen);
+  }
+}
+
+/* Console commands: CS2's ICvar (tier0, "VEngineCvar007") RegisterConCommand, vtable slot 42, as
+   HLAE's WrpConsole does. The command record's layout and its constants are HLAE's (icvar.h). */
+typedef struct {
+  const char* name;
+  const char* help;
+  int64_t flags;
+  void* callback; /* an object whose vtable's first entry is the handler */
+  size_t kind;    /* 0x0101: the callback is an interface object */
+  size_t unk40;
+  size_t unk48;
+  size_t next;
+} console_cmd;
+
+static void (*g_msg)(const char*, ...);
+
+/* CCommand keeps the whole line in an inline buffer: find it by the command's own name. */
+static void on_mirv_campath(void* self, void* ctx, const char* args) {
+  (void)self, (void)ctx;
+  const char* line = memmem(args, 1024, "mirv_campath", 12);
+  if (!line) return;
+  char buf[512], out[200];
+  snprintf(buf, sizeof buf, "campath%s", line + 12);
+  size_t n = strlen(buf);
+  while (n && (buf[n - 1] == ' ' || buf[n - 1] == '\n')) buf[--n] = 0;
+  handle(buf, out, sizeof out);
+  if (out[0] && g_msg) g_msg("%s\n", out);
+}
+
+static void* g_campath_vtable[] = {(void*)on_mirv_campath};
+static struct { void** vtable; } g_campath_cb = {g_campath_vtable};
+static console_cmd g_campath_cmd = {"mirv_campath", "HLAE's campath on Linux. mirv_campath for usage.", 0, &g_campath_cb, 0x0101, 0, 1, 0};
+
+static void register_commands(void) {
+  void* tier0 = dlopen("libtier0.so", RTLD_NOW | RTLD_NOLOAD);
+  if (!tier0) return;
+  g_msg = (void (*)(const char*, ...))dlsym(tier0, "Msg");
+  void* (*create)(const char*, int*) = (void* (*)(const char*, int*))dlsym(tier0, "CreateInterface");
+  void* cvar = create ? create("VEngineCvar007", NULL) : NULL;
+  if (!cvar) return;
+  size_t (*reg)(void*, console_cmd*, int64_t) = (*(size_t (***)(void*, console_cmd*, int64_t))cvar)[42];
+  size_t id = reg(cvar, &g_campath_cmd, 0);
+  if (g_msg) g_msg("liboacam: mirv_campath registered (%zu)\n", id);
+}
+
+static double ease(double t) { return t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t); }
+
+/* Yaw takes the short way round. */
+static double lerp_angle(double a, double b, double e) {
+  double d = fmod(b - a + 540.0, 360.0) - 180.0;
+  return a + d * e;
+}
+
+/* Called from SetUpView in place of engine->IsPlayingDemo(), with the CViewSetup. */
+static int on_setup_view(unsigned char* setup) {
+  /* CGlobalVars: curtime is the float at +48 (HLAE's MirvTime). */
+  if (g_globals_slot && *g_globals_slot) g_curtime = *(float*)((unsigned char*)*g_globals_slot + 48);
+  {
+    const float* o = (const float*)(setup + OFF_ORIGIN);
+    const float* r = (const float*)(setup + OFF_ANGLES);
+    g_seen = (campath_view){o[0], o[1], o[2], r[0], r[1], r[2], *(const float*)(setup + OFF_FOV)};
+  }
+  static int registered;
+  if (!registered) registered = 1, register_commands();
+  if (g_sock >= 0) poll_commands();
+  campath_view cv;
+  if (!g_mode && g_cp_on && campath_eval(&g_cp, g_curtime, &cv)) {
+    float* o = (float*)(setup + OFF_ORIGIN);
+    float* r = (float*)(setup + OFF_ANGLES);
+    o[0] = cv.x, o[1] = cv.y, o[2] = cv.z;
+    r[0] = cv.pitch, r[1] = cv.yaw, r[2] = cv.roll;
+    *(float*)(setup + OFF_FOV) = cv.fov;
+  }
+  if (g_mode) {
+    view_t v = g_a;
+    if (g_mode == 3) {
+      /* Source axes: forward (cos p cos y, cos p sin y, -sin p), right (sin y, -cos y, 0), up z. */
+      double t = now(), dt = t - g_fly_at;
+      g_fly_at = t;
+      if (dt > 0.1) dt = 0.1; /* a stall must not throw the camera across the map */
+      double p = g_a.v[3] * 3.14159265358979 / 180, y = g_a.v[4] * 3.14159265358979 / 180;
+      double f = g_fly_rate[0] * dt, rt = g_fly_rate[1] * dt, u = g_fly_rate[2] * dt;
+      g_a.v[0] += f * cos(p) * cos(y) + rt * sin(y);
+      g_a.v[1] += f * cos(p) * sin(y) - rt * cos(y);
+      g_a.v[2] += -f * sin(p) + u;
+      g_a.v[3] = fmax(-89, fmin(89, g_a.v[3] + g_fly_rate[3] * dt));
+      g_a.v[4] = fmod(g_a.v[4] + g_fly_rate[4] * dt, 360.0);
+      v = g_a;
+    }
+    if (g_mode == 2) {
+      double e = ease((now() - g_t0) / g_secs);
+      for (int i = 0; i < 6; ++i) v.v[i] = i == 4 ? lerp_angle(g_a.v[i], g_b.v[i], e) : g_a.v[i] + (g_b.v[i] - g_a.v[i]) * e;
+    }
+    float* o = (float*)(setup + OFF_ORIGIN);
+    float* r = (float*)(setup + OFF_ANGLES);
+    o[0] = v.v[0], o[1] = v.v[1], o[2] = v.v[2];
+    r[0] = v.v[3], r[1] = v.v[4], r[2] = 0;
+    *(float*)(setup + OFF_FOV) = v.v[5];
+  }
+  {
+    const float* o = (const float*)(setup + OFF_ORIGIN);
+    const float* r = (const float*)(setup + OFF_ANGLES);
+    g_shown = (campath_view){o[0], o[1], o[2], r[0], r[1], r[2], *(const float*)(setup + OFF_FOV)};
+  }
+  void* engine = *g_engine_slot;
+  if (g_exec[0]) {
+    /* ISource2EngineToClient::ExecuteClientCmd, slot 51 (HLAE's cdll_int.h); IsPlayingDemo is 42. */
+    void (*execute)(void*, int, const char*, int, double, uint64_t) = (*(void (***)(void*, int, const char*, int, double, uint64_t))engine)[51];
+    execute(engine, 0, g_exec, 1, NAN, 0);
+    g_exec[0] = 0;
+  }
+  int (*is_playing_demo)(void*) = (*(int (***)(void*))engine)[0x150 / 8];
+  return is_playing_demo(engine);
+}
+
+static int (*const g_hook)(unsigned char*) = on_setup_view; /* call [rax] reads the target from here */
+
+static int match_pat(const unsigned char* p, const char* s) {
+  for (; *s; s += (s[2] ? 3 : 2), ++p) {
+    if (s[0] == '?') continue;
+    if (*p != (unsigned char)strtoul((char[]){s[0], s[1], 0}, NULL, 16)) return 0;
+  }
+  return 1;
+}
+
+struct find { uintptr_t lo, hi; };
+static int find_client(struct dl_phdr_info* info, size_t size, void* data) {
+  (void)size;
+  if (!info->dlpi_name || !strstr(info->dlpi_name, "/libclient.so")) return 0;
+  struct find* f = data;
+  for (int i = 0; i < info->dlpi_phnum; ++i) {
+    const ElfW(Phdr)* ph = &info->dlpi_phdr[i];
+    if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X)) {
+      f->lo = info->dlpi_addr + ph->p_vaddr;
+      f->hi = f->lo + ph->p_memsz;
+    }
+  }
+  return 1;
+}
+
+static int patch(void) {
+  struct find f = {0, 0};
+  dl_iterate_phdr(find_client, &f);
+  if (!f.lo) return 0;
+  unsigned char* hit = NULL;
+  int count = 0;
+  for (unsigned char* p = (unsigned char*)f.lo; p + 48 < (unsigned char*)f.hi; ++p)
+    if (match_pat(p, PATTERN)) hit = p, ++count;
+  if (count != 1) {
+    fprintf(stderr, "oacam: SetUpView pattern found %d times, not patching\n", count);
+    return -1;
+  }
+  /* Same register as the [r14+0x4a0] origin reads before it. */
+  g_engine_slot = (void**)(hit + 7 + *(int32_t*)(hit + 3));
+  unsigned char code[19] = {0x4c, 0x89, 0xf7, /* mov rdi, r14 (CViewSetup) */
+                            0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, /* movabs rax, &g_hook */
+                            0xff, 0x10, /* call [rax] */
+                            0x0f, 0x1f, 0x40, 0x00}; /* nop */
+  const void* target = &g_hook;
+  memcpy(code + 5, &target, 8);
+  uintptr_t page = (uintptr_t)hit & ~(uintptr_t)4095;
+  if (mprotect((void*)page, 8192, PROT_READ | PROT_WRITE | PROT_EXEC)) return -1;
+  memcpy(hit, code, sizeof code);
+  mprotect((void*)page, 8192, PROT_READ | PROT_EXEC);
+  fprintf(stderr, "oacam: patched SetUpView at libclient+0x%lx\n", (unsigned long)((uintptr_t)hit - f.lo));
+  return 1;
+}
+
+/* X-ray colours, as HLAE's mirv_colors: the glow colour setter stores RGBA (packed a,b,g,r) at +0x40, then
+ * notifies the object at +0x18. CS2's own T and CT x-ray colours are swapped for ours; other glows pass through. */
+#define GLOW_PATTERN "39 77 40 74 03 89 77 40 48 8B 7F 18 48 85 FF 74 ?? E9"
+#define GLOW_T_DEFAULT 0x56AFE0u
+#define GLOW_CT_DEFAULT 0xDD9B72u
+static void (*g_glow_notify)(void*, uint32_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+static void on_set_glow(unsigned char* prop, uint32_t color, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5) {
+  uint32_t rgb = color & 0xFFFFFFu;
+  if (g_glow_on && rgb == GLOW_T_DEFAULT) color = (color & 0xFF000000u) | g_glow_t;
+  else if (g_glow_on && rgb == GLOW_CT_DEFAULT) color = (color & 0xFF000000u) | g_glow_ct;
+  *(uint32_t*)(prop + 0x40) = color;
+  void* child = *(void**)(prop + 0x18);
+  if (child) g_glow_notify(child, color, a2, a3, a4, a5);
+}
+static void (*const g_glow_hook)(unsigned char*, uint32_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t) = on_set_glow;
+
+static void patch_glow(void) {
+  struct find f = {0, 0};
+  dl_iterate_phdr(find_client, &f);
+  unsigned char* hit = NULL;
+  int count = 0;
+  for (unsigned char* p = (unsigned char*)f.lo; f.lo && p + 32 < (unsigned char*)f.hi; ++p)
+    if (match_pat(p, GLOW_PATTERN)) hit = p, ++count;
+  if (count != 1) return (void)fprintf(stderr, "oacam: glow colour setter found %d times, x-ray keeps CS2's colours\n", count);
+  g_glow_notify = (void*)(hit + 22 + *(int32_t*)(hit + 18));
+  unsigned char code[12] = {0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, /* movabs rax, on_set_glow */
+                            0xff, 0xe0};                         /* jmp rax */
+  const void* target = (const void*)g_glow_hook;
+  memcpy(code + 2, &target, 8);
+  uintptr_t page = (uintptr_t)hit & ~(uintptr_t)4095;
+  if (mprotect((void*)page, 8192, PROT_READ | PROT_WRITE | PROT_EXEC)) return;
+  memcpy(hit, code, sizeof code);
+  mprotect((void*)page, 8192, PROT_READ | PROT_EXEC);
+  fprintf(stderr, "oacam: x-ray colours at libclient+0x%lx\n", (unsigned long)((uintptr_t)hit - f.lo));
+}
+
+/* Source2Client002's SetGlobals (slot 11, as HLAE) stores its argument: mov [rip+x], rsi. */
+static void find_globals(void) {
+  void* h = dlopen("libclient.so", RTLD_NOW | RTLD_NOLOAD);
+  if (!h) return;
+  void* (*create)(const char*, int*) = (void* (*)(const char*, int*))dlsym(h, "CreateInterface");
+  void* client = create ? create("Source2Client002", NULL) : NULL;
+  if (!client) return fprintf(stderr, "oacam: no Source2Client002\n"), (void)0;
+  for (int slot = 11; slot <= 12 && !g_globals_slot; ++slot) {
+    unsigned char* fn = (*(unsigned char***)client)[slot];
+    for (int i = 0; i < 48; ++i)
+      if (fn[i] == 0x48 && fn[i + 1] == 0x89 && fn[i + 2] == 0x35) {
+        g_globals_slot = (void**)(fn + i + 7 + *(int32_t*)(fn + i + 3));
+        fprintf(stderr, "oacam: globals via slot %d\n", slot);
+        break;
+      }
+  }
+  if (!g_globals_slot) fprintf(stderr, "oacam: SetGlobals not recognised, no game time\n");
+}
+
+static void* waiter(void* arg) {
+  (void)arg;
+  for (int i = 0; i < 600; ++i) { /* libclient.so is dlopen'ed late; wait up to 2 minutes */
+    int r = patch();
+    if (r) {
+      if (r > 0) find_globals(), patch_glow();
+      return NULL;
+    }
+    usleep(200000);
+  }
+  fprintf(stderr, "oacam: libclient.so never loaded\n");
+  return NULL;
+}
+
+__attribute__((constructor)) static void init(void) {
+  const char* exe = getenv("OACAM_ONLY");
+  char self[256] = "";
+  ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+  if (n > 0) self[n] = 0;
+  if (!strstr(self, exe && *exe ? exe : "/cs2")) return; /* LD_PRELOAD reaches every child process */
+  g_sock = socket(AF_INET, SOCK_DGRAM, 0);
+  struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  const char* port = getenv("OACAM_PORT");
+  a.sin_port = htons(port ? atoi(port) : 27999);
+  if (bind(g_sock, (struct sockaddr*)&a, sizeof a)) close(g_sock), g_sock = -1;
+  pthread_t t;
+  pthread_create(&t, NULL, waiter, NULL);
+  pthread_detach(t);
+}

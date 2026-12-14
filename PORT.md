@@ -1,0 +1,42 @@
+# Porting HLAE's CS2 side to Linux
+
+`liboacam.so` is the start: HLAE's SetUpView camera override and its
+`ExecuteClientCmd` call, found again in the Linux `libclient.so`. This is the
+rest of `AfxHookSource2` (about 21,000 lines) and the shared code it uses,
+in the order that pays off first.
+
+Source: https://github.com/advancedfx/advancedfx, MIT (see THIRD_PARTY.md).
+
+## What it takes on Linux
+
+- **Hooks.** HLAE uses Microsoft Detours and byte patterns in `client.dll`.
+  Here: an `LD_PRELOAD` library, patterns found again in the Linux
+  binaries, and our own small patcher (inline jumps or call-site patches,
+  like the SetUpView one). The vtable layouts have matched so far
+  (`IsPlayingDemo` is slot 42 on both).
+- **Interfaces.** HLAE gets engine interfaces from `CreateInterface`. The same
+  exports exist in the Linux `.so` files, so `dlsym` gives them to us.
+- **Rendering.** Everything drawn or recorded goes through Direct3D 11 on
+  Windows (`RenderSystemDX11Hooks.cpp`, 6,500 lines). Linux CS2 renders with
+  Vulkan, so those parts are rewrites, not ports.
+
+## Order
+
+1. **Console commands in the game.** Started (2026-11-16): `mirv_campath` is registered through `ICvar::RegisterConCommand` (slot 42) and shares the UDP handler. The next `mirv_*` commands reuse `console_cmd`.
+   Register `mirv_*` commands with the
+   engine's `ICvar`, so everything below runs from the console, cfgs and binds,
+   as well as from our UDP port.
+2. **mirv_campath.** Done (2026-11-16): `campath.h`, driven over the UDP port (`campath add/enable/clear/print/save/load`), HLAE's XML. Rotation is squad, HLAE's default sCubic.
+   `shared/CamPath.cpp` and `shared/MirvCampath.cpp`: keyframes,
+   cubic interpolation, save and load. It's plain C++ and ports almost as is. It
+   plugs into the SetUpView override we already have.
+3. **mirv_input and mirv_camio.** A free camera, plus camera import and export.
+4. **mirv_fov, mirv_time.** Small. They need the game clock and the FOV hook.
+5. **Game-side looks:** `mirv_deathmsg`, `mirv_replace_name`, `mirv_colors`,
+   `mirv_glow`, `mirv_noflash`, `mirv_viewmodel`, `mirv_sky`, `mirv_fix`. Each one
+   needs its own patterns found again in the Linux binaries.
+6. **Entities and events:** `mirv_listentities`, the game event hooks, the schema
+   system.
+7. **mirv_streams** (recording passes, depth and matte): a Vulkan rewrite.
+8. **Drawing the campath in the game** (`CampathDrawer`): Vulkan.
+9. **mirv_script** (HLAE's Rust/JS scripting) and ReShade.

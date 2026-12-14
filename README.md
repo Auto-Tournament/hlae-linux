@@ -1,0 +1,82 @@
+<div align="center">
+  <img src=".github/icon.svg" alt="HLAE for Linux" width="96" />
+  <h1>HLAE for Linux</h1>
+  <p><strong>HLAE's CS2 camera tools, ported to Linux CS2</strong></p>
+  <p>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+    <a href="https://github.com/advancedfx/advancedfx"><img src="https://img.shields.io/badge/based%20on-HLAE-orange" alt="Based on HLAE" /></a>
+    <a href="https://discord.gg/n7gHYau7aW"><img src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white" alt="Discord" /></a>
+  </p>
+</div>
+
+<br />
+
+> [!CAUTION]
+> Early days. Only the camera works so far: a fixed or moving view, `mirv_campath`, a free camera and x-ray outlines. Everything else from HLAE is still to come (see [PORT.md](PORT.md)).
+
+[HLAE](https://github.com/advancedfx/advancedfx) is the movie-making and broadcast toolkit for Counter-Strike, and it only runs on Windows. This repo brings its CS2 side to Linux, one piece at a time.
+
+It's a small library, `liboacam.so`. You load it into CS2 with `LD_PRELOAD`. It finds the same spot in the Linux `libclient.so` that HLAE hooks in `client.dll` (the `IsPlayingDemo()` call inside `CViewRender::SetUpView`) and takes over the view from there.
+
+This is not an official HLAE project and isn't affiliated with advancedfx. It's part of [Auto Tournament](https://github.com/Auto-Tournament/auto-tournament).
+
+## Features
+
+- Take over the spectator's view: hold a fixed camera, or ease from one view to another
+- `mirv_campath` as in HLAE: keyframes on the game clock, smooth position, rotation and FOV, and HLAE's campath XML for save and load
+- A free camera that starts from whatever is on screen
+- X-ray outlines in your own T and CT colours
+- Run console commands in the game from outside it
+- Read the game time on screen
+
+## Build
+
+You need Docker. `build.sh` builds in Valve's Steam Runtime (sniper) SDK, so the library loads inside CS2's runtime:
+
+```bash
+./build.sh
+```
+
+That gives you `liboacam.so`. The campath maths has its own test, which runs anywhere:
+
+```bash
+cc -std=c11 -Wall -Wextra -o campath_test campath_test.c -lm && ./campath_test
+```
+
+## Use
+
+Start CS2 with the library in `LD_PRELOAD` and with `-insecure` (like HLAE, it changes the game, so stay off VAC servers). For example, in Steam's launch options:
+
+```
+LD_PRELOAD=/path/to/liboacam.so %command% -insecure
+```
+
+The library only switches on in the `cs2` process. Set `OACAM_ONLY` to match a different executable name.
+
+Then send it text commands over UDP on `127.0.0.1:27999` (set `OACAM_PORT` to change the port):
+
+```bash
+echo "cam 0 0 128 10 90 90" | nc -u -w0 127.0.0.1 27999
+```
+
+| Command | What it does |
+| --- | --- |
+| `cam x y z pitch yaw fov` | Hold this view |
+| `path secs x1 y1 z1 p1 y1 f1 x2 y2 z2 p2 y2 f2` | Ease from the first view to the second |
+| `fly [fwd right up pitch yaw]` | Free camera from the view on screen; rates in units/s and degrees/s |
+| `off` | Give the view back to the game |
+| `exec <console commands>` | Run them in the game, as the console would |
+| `time` | Replies `time <curtime>`, the game time on screen |
+| `campath add [t x y z pitch yaw roll fov]` | Add a key; with no numbers, the view on screen at the current game time |
+| `campath enable 0\|1`, `clear`, `print`, `save <file>`, `load <file>` | HLAE's `mirv_campath` |
+| `glow on\|off`, `glow RRGGBB RRGGBB` | X-ray outlines on or off, or their T and CT colours |
+
+The campath commands also work in the game console as `mirv_campath`, the same as in HLAE.
+
+## What's next
+
+[PORT.md](PORT.md) lists the rest of HLAE's CS2 side in the order we plan to port it. Anything HLAE draws or records through Direct3D 11 needs a Vulkan rewrite on Linux, so recording passes and the in-game campath drawing come last.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). Parts are ported from HLAE, which is also MIT; its notice is in [THIRD_PARTY.md](THIRD_PARTY.md).
