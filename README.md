@@ -28,6 +28,7 @@ This is not an official HLAE project and isn't affiliated with advancedfx. It's 
 - X-ray outlines in your own T and CT colours
 - Run console commands in the game from outside it, or at a demo tick or game time with `mirv_cmd`
 - Read the game time on screen
+- HLAE's command names (`mirv_campath`, `mirv_cmd`, `mirv_input`, `mirv_colors`) next to the short ones, over UDP and in the game console
 
 ## Build
 
@@ -37,11 +38,12 @@ You need Docker. `build.sh` builds in Valve's Steam Runtime (sniper) SDK, so the
 ./build.sh
 ```
 
-That gives you `liboacam.so`. The campath maths and the tick schedule have their own tests, which run anywhere:
+That gives you `liboacam.so`. The campath maths, the tick schedule and the command handling have their own tests, which run anywhere:
 
 ```bash
 cc -std=c11 -Wall -Wextra -o campath_test campath_test.c -lm && ./campath_test
 cc -std=c11 -Wall -Wextra -o cmdsched_test cmdsched_test.c -lm && ./cmdsched_test
+cc -std=c11 -Wall -Wextra -o oacam_test oacam_test.c -lpthread -lm -ldl && ./oacam_test
 ```
 
 ## Use
@@ -79,7 +81,20 @@ echo "cam 0 0 128 10 90 90" | nc -u -w0 127.0.0.1 27999
 | `cmd remove <index>`, `enabled 0\|1`, `clear`, `print` | Remove one, pause, empty or list the schedule |
 | `cmd save <file>`, `load <file>` | HLAE's command XML |
 
-The campath and cmd commands also work in the game console as `mirv_campath` and `mirv_cmd`, the same as in HLAE.
+### HLAE's names
+
+The commands above keep their names. HLAE's names work too, with HLAE's words, over UDP and in the game console:
+
+| HLAE | Same as |
+| --- | --- |
+| `mirv_campath ...` | `campath ...` |
+| `mirv_cmd ...` | `cmd ...` |
+| `mirv_input camera` | `fly` with no rates: a free camera from the view on screen |
+| `mirv_input end` | `off` |
+| `mirv_input position <x> <y> <z>`, `angles <pitch> <yaw> <roll>`, `fov <fov>` | Move that camera; `*` keeps a value |
+| `mirv_colors glow t\|ct <colour>` | One team's colour of `glow RRGGBB RRGGBB`. `<colour>` is `default`, `red`, `green`, `blue`, `yellow`, `cyan`, `magenta`, `white`, `black` or `<r> <g> <b> <a>`; a colour turns the x-ray colours on, as `glow` does |
+
+`cam`, `path`, `time`, `exec` and `glow on|off` have no HLAE counterpart in CS2. Not here yet: `mirv_input fov real`, HLAE's keyboard and mouse control of the camera, and `mirv_colors trails`, `smokes` and `teamid`.
 
 ## What's next
 

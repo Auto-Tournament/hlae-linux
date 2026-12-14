@@ -15,7 +15,12 @@
  *   fly [fwd right up pitch yaw]                  free camera from the view on screen; rates in units/s and deg/s
  *   glow on|off | glow RRGGBB RRGGBB              x-ray outlines on or off, or their T and CT colours
  *   cmd addAtTick|addAtTime|addTick|add|edit|remove|enabled|clear|print|load|save ...   HLAE's mirv_cmd (cmdsched.h)
- * The campath and cmd commands are also the console commands mirv_campath and mirv_cmd, as in HLAE.
+ * HLAE's names work too, over UDP and as console commands in the game:
+ *   mirv_campath ...                              campath ...
+ *   mirv_cmd ...                                  cmd ...
+ *   mirv_input camera | end                       fly (no rates) | off
+ *   mirv_input position|angles <3 values> | fov <fov>   move that camera (angles: pitch yaw roll); * keeps a value
+ *   mirv_colors glow t|ct default|<name>|<r> <g> <b> <a>   one team's x-ray colour, as glow RRGGBB RRGGBB sets both
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -41,6 +46,9 @@ enum { OFF_FOV = 0x498, OFF_ORIGIN = 0x4a0, OFF_ANGLES = 0x4b8 };
 /* lea rax,[rip+engine]; mov rdi,[rax]; mov rax,[rdi]; call [rax+0x150]; test al,al; je;
    then the cl_demoviewoverride read: mov rax,[rip+cvar]; pxor xmm1,xmm1; movss xmm0,[rax+0x58] */
 static const char PATTERN[] = "48 8d 05 ?? ?? ?? ?? 48 8b 38 48 8b 07 ff 90 50 01 00 00 84 c0 74 ?? 48 8b 05 ?? ?? ?? ?? 66 0f ef c9 f3 0f 10 40 58";
+/* X-ray colours, packed a,b,g,r. Alpha 0 keeps the game's alpha; HLAE's colours set their own. */
+#define GLOW_T_DEFAULT 0x56AFE0u
+#define GLOW_CT_DEFAULT 0xDD9B72u
 static volatile int g_glow_on = 1;
 static volatile uint32_t g_glow_t = 0x482AC0u;  /* #c02a48, T outline */
 static volatile uint32_t g_glow_ct = 0xC05448u; /* #4854c0, CT outline */
@@ -52,6 +60,7 @@ typedef struct { double v[6]; } view_t; /* x y z pitch yaw fov */
 static int g_mode;                       /* 0 off, 1 hold, 2 path, 3 fly */
 static double g_fly_rate[5];             /* forward right up (units/s), pitch yaw (deg/s) */
 static double g_fly_at;
+static double g_fly_roll;                /* the free camera's roll, which mirv_input angles sets */
 static view_t g_a, g_b;
 static double g_t0, g_secs;
 static char g_exec[1024]; /* commands waiting for the game thread */
@@ -70,10 +79,96 @@ static double now(void) {
   return ts.tv_sec + ts.tv_nsec / 1e9;
 }
 
+/* The free camera starts where the viewer already is; afterwards only its rates and mirv_input move it. */
+static void fly_start(void) {
+  if (g_mode == 3) return;
+  g_a.v[0] = g_shown.x, g_a.v[1] = g_shown.y, g_a.v[2] = g_shown.z;
+  g_a.v[3] = g_shown.pitch, g_a.v[4] = g_shown.yaw, g_a.v[5] = g_shown.fov;
+  g_fly_roll = g_shown.roll;
+  g_fly_at = now();
+  g_mode = 3;
+}
+
+static void view_off(void) {
+  memset(g_fly_rate, 0, sizeof g_fly_rate);
+  g_mode = 0;
+}
+
+/* HLAE's mirv_input, as far as this library goes: camera and end start and stop the free camera (end gives
+   the view back, as off does), and position, angles and fov move it. HLAE's usage calls the angles
+   <yPitch> <xRoll> <zYaw>, but it sets pitch, yaw, roll in that order. */
+static void input_console(const char* line, char* out, size_t size) {
+  char sub[16], fov[32], more[2];
+  const char* rest = con_word(line, sub, sizeof sub);
+  if (con_is(sub, "camera")) {
+    fly_start();
+  } else if (con_is(sub, "end")) {
+    view_off();
+  } else if (con_is(sub, "position")) {
+    if (!con_three(rest, (double* const[]){&g_a.v[0], &g_a.v[1], &g_a.v[2]}))
+      con_say(out, size,
+              "mirv_input position <x> <y> <z> - Set new position (only useful in camera input mode), use * where you don't want changes.\n"
+              "Current value: %f %f %f\n",
+              g_shown.x, g_shown.y, g_shown.z);
+  } else if (con_is(sub, "angles")) {
+    if (!con_three(rest, (double* const[]){&g_a.v[3], &g_a.v[4], &g_fly_roll}))
+      con_say(out, size,
+              "mirv_input angles <pitch> <yaw> <roll> - Set new angles (only useful in camera input mode), use * where you don't want changes.\n"
+              "Current value: %f %f %f\n",
+              g_shown.pitch, g_shown.yaw, g_shown.roll);
+  } else if (con_is(sub, "fov")) {
+    con_word(con_word(rest, fov, sizeof fov), more, sizeof more);
+    if (fov[0] && !more[0] && !con_is(fov, "real")) g_a.v[5] = atof(fov); /* `fov real` needs the view's aspect: not here */
+    else con_say(out, size, "mirv_input fov <fov> - Set new fov (only useful in camera input mode).\nCurrent value: %f\n", g_shown.fov);
+  } else {
+    con_say(out, size,
+            "Usage:\n"
+            "mirv_input camera - Enable camera input mode (fly over UDP sets its speeds).\n"
+            "mirv_input end - End input mode(s).\n"
+            "mirv_input position [...]\n"
+            "mirv_input angles [...]\n"
+            "mirv_input fov [...]\n");
+  }
+}
+
+/* HLAE's mirv_colors glow t|ct: one team's x-ray colour. A colour turns the x-ray colours on, as `glow RRGGBB
+   RRGGBB` does; HLAE lifts 0 channels to 1, since a 0 breaks the glow. */
+static void colors_console(const char* line, char* out, size_t size) {
+  char what[16], team[8], word[16], more[2];
+  const char* rest = con_word(con_word(line, what, sizeof what), team, sizeof team);
+  int t = con_is(team, "t");
+  volatile uint32_t* c = t ? &g_glow_t : con_is(team, "ct") ? &g_glow_ct : NULL;
+  uint32_t v, def = t ? GLOW_T_DEFAULT : GLOW_CT_DEFAULT;
+  if (!con_is(what, "glow") || !c) {
+    con_say(out, size, "mirv_colors glow t <option> - Control T color.\nmirv_colors glow ct <option> - Control CT color.\n");
+    return;
+  }
+  con_word(con_word(rest, word, sizeof word), more, sizeof more);
+  if (con_is(word, "default") && !more[0]) {
+    *c = def;
+  } else if (con_color(rest, &v)) {
+    for (int s = 0; s < 32; s += 8)
+      if (!(v >> s & 0xFF)) v |= 1u << s;
+    *c = v, g_glow_on = 1;
+  } else {
+    con_say(out, size, "mirv_colors glow %s <option> - Control %s color.\nCurrent value: ", t ? "t" : "ct", t ? "T" : "CT");
+    if ((*c & 0xFFFFFFu) == def) con_say(out, size, "default\n");
+    else con_say(out, size, "%u %u %u %u\n", *c & 0xFF, *c >> 8 & 0xFF, *c >> 16 & 0xFF, *c >> 24);
+    con_say(out, size, "<option>: default, red, green, blue, yellow, cyan, magenta, white, black or <r> <g> <b> <a>\n");
+  }
+}
+
+/* What follows `name` if `buf` starts with that word, else NULL. */
+static const char* after(const char* buf, const char* name) {
+  size_t n = strlen(name);
+  return !strncmp(buf, name, n) && (buf[n] == ' ' || !buf[n]) ? buf + n : NULL;
+}
+
 /* One command, from the UDP port or the console. A reply, if any, goes in `out` ("" = none). */
 static void handle(const char* buf, char* out, size_t outlen) {
   out[0] = 0;
   double a[13];
+  const char* rest;
   if (sscanf(buf, "cam %lf %lf %lf %lf %lf %lf", &a[0], &a[1], &a[2], &a[3], &a[4], &a[5]) == 6) {
     memcpy(g_a.v, a, sizeof g_a.v);
     g_mode = 1;
@@ -91,24 +186,21 @@ static void handle(const char* buf, char* out, size_t outlen) {
     else if (sscanf(buf, "glow %6x %6x", &t, &ct) == 2) /* RRGGBB for T, then CT */
       g_glow_t = ((t & 0xFF) << 16) | (t & 0xFF00) | (t >> 16), g_glow_ct = ((ct & 0xFF) << 16) | (ct & 0xFF00) | (ct >> 16), g_glow_on = 1;
   } else if (!strncmp(buf, "fly", 3)) {
-    /* Start where the viewer already is; afterwards only the rates change. */
-    if (g_mode != 3) {
-      g_a.v[0] = g_shown.x, g_a.v[1] = g_shown.y, g_a.v[2] = g_shown.z;
-      g_a.v[3] = g_shown.pitch, g_a.v[4] = g_shown.yaw, g_a.v[5] = g_shown.fov;
-      g_fly_at = now();
-      g_mode = 3;
-    }
+    fly_start();
     double r[5];
     if (sscanf(buf, "fly %lf %lf %lf %lf %lf", &r[0], &r[1], &r[2], &r[3], &r[4]) == 5) memcpy(g_fly_rate, r, sizeof r);
   } else if (!strncmp(buf, "off", 3)) {
-    memset(g_fly_rate, 0, sizeof g_fly_rate);
-    g_mode = 0;
+    view_off();
   } else if (!strncmp(buf, "time", 4)) {
     snprintf(out, outlen, "time %.4f", (double)g_curtime);
-  } else if (!strncmp(buf, "campath", 7) && (buf[7] == ' ' || !buf[7])) {
-    campath_console(&g_cp, &g_cp_on, g_curtime, &g_shown, buf + 7, out, outlen);
-  } else if (!strncmp(buf, "cmd", 3) && (buf[3] == ' ' || !buf[3])) {
-    cmdsched_console(&g_cmds, buf + 3, out, outlen);
+  } else if ((rest = after(buf, "campath")) || (rest = after(buf, "mirv_campath"))) {
+    campath_console(&g_cp, &g_cp_on, g_curtime, &g_shown, rest, out, outlen);
+  } else if ((rest = after(buf, "cmd")) || (rest = after(buf, "mirv_cmd"))) {
+    cmdsched_console(&g_cmds, rest, out, outlen);
+  } else if ((rest = after(buf, "mirv_input"))) {
+    input_console(rest, out, outlen);
+  } else if ((rest = after(buf, "mirv_colors"))) {
+    colors_console(rest, out, outlen);
   } else if (!strncmp(buf, "exec ", 5)) {
     size_t have = strlen(g_exec), add = strlen(buf + 5);
     if (have + add + 2 < sizeof g_exec) {
@@ -154,13 +246,13 @@ typedef struct {
 static void (*g_msg)(const char*, ...);
 
 /* CCommand keeps the whole line in an inline buffer: find it by the command's own name, then handle it
-   as the UDP command `as`. */
-static void console_line(const char* args, const char* name, const char* as) {
+   as the same line over UDP would be. */
+static void console_line(const char* args, const char* name) {
   const char* line = memmem(args, 1024, name, strlen(name));
   if (!line) return;
   static char out[OUT_SIZE];
   char buf[512];
-  snprintf(buf, sizeof buf, "%s%s", as, line + strlen(name));
+  snprintf(buf, sizeof buf, "%s", line);
   size_t n = strlen(buf);
   while (n && (buf[n - 1] == ' ' || buf[n - 1] == '\n')) buf[--n] = 0;
   handle(buf, out, sizeof out);
@@ -173,22 +265,21 @@ static void console_line(const char* args, const char* name, const char* as) {
   }
 }
 
-static void on_mirv_campath(void* self, void* ctx, const char* args) {
-  (void)self, (void)ctx;
-  console_line(args, "mirv_campath", "campath");
+/* The engine calls the callback object's first virtual with the object itself, so one handler serves every
+   command: the object carries the command's name. */
+typedef struct { void** vtable; const char* name; } console_cb;
+static void on_console(console_cb* self, void* ctx, const char* args) {
+  (void)ctx;
+  console_line(args, self->name);
 }
-
-static void on_mirv_cmd(void* self, void* ctx, const char* args) {
-  (void)self, (void)ctx;
-  console_line(args, "mirv_cmd", "cmd");
-}
-
-static void* g_campath_vtable[] = {(void*)on_mirv_campath};
-static struct { void** vtable; } g_campath_cb = {g_campath_vtable};
-static console_cmd g_campath_cmd = {"mirv_campath", "HLAE's campath on Linux. mirv_campath for usage.", 0, &g_campath_cb, 0x0101, 0, 1, 0};
-static void* g_cmd_vtable[] = {(void*)on_mirv_cmd};
-static struct { void** vtable; } g_cmd_cb = {g_cmd_vtable};
-static console_cmd g_cmd_cmd = {"mirv_cmd", "HLAE's mirv_cmd on Linux: commands at demo ticks. mirv_cmd for usage.", 0, &g_cmd_cb, 0x0101, 0, 1, 0};
+static void* g_console_vtable[] = {(void*)on_console};
+static console_cb g_console_cbs[] = {
+    {g_console_vtable, "mirv_campath"}, {g_console_vtable, "mirv_cmd"}, {g_console_vtable, "mirv_input"}, {g_console_vtable, "mirv_colors"}};
+static console_cmd g_console_cmds[] = {
+    {"mirv_campath", "HLAE's campath on Linux. mirv_campath for usage.", 0, &g_console_cbs[0], 0x0101, 0, 1, 0},
+    {"mirv_cmd", "HLAE's mirv_cmd on Linux: commands at demo ticks. mirv_cmd for usage.", 0, &g_console_cbs[1], 0x0101, 0, 1, 0},
+    {"mirv_input", "HLAE's mirv_input on Linux: the free camera. mirv_input for usage.", 0, &g_console_cbs[2], 0x0101, 0, 1, 0},
+    {"mirv_colors", "HLAE's mirv_colors on Linux: x-ray colours. mirv_colors for usage.", 0, &g_console_cbs[3], 0x0101, 0, 1, 0}};
 
 static void register_commands(void) {
   void* tier0 = dlopen("libtier0.so", RTLD_NOW | RTLD_NOLOAD);
@@ -198,9 +289,10 @@ static void register_commands(void) {
   void* cvar = create ? create("VEngineCvar007", NULL) : NULL;
   if (!cvar) return;
   size_t (*reg)(void*, console_cmd*, int64_t) = (*(size_t (***)(void*, console_cmd*, int64_t))cvar)[42];
-  size_t id = reg(cvar, &g_campath_cmd, 0);
-  size_t cmd_id = reg(cvar, &g_cmd_cmd, 0);
-  if (g_msg) g_msg("liboacam: mirv_campath (%zu) and mirv_cmd (%zu) registered\n", id, cmd_id);
+  for (size_t i = 0; i < sizeof g_console_cmds / sizeof *g_console_cmds; ++i) {
+    size_t id = reg(cvar, &g_console_cmds[i], 0);
+    if (g_msg) g_msg("liboacam: %s registered (%zu)\n", g_console_cmds[i].name, id);
+  }
 }
 
 static double ease(double t) { return t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t); }
@@ -258,7 +350,7 @@ static int on_setup_view(unsigned char* setup) {
     float* o = (float*)(setup + OFF_ORIGIN);
     float* r = (float*)(setup + OFF_ANGLES);
     o[0] = v.v[0], o[1] = v.v[1], o[2] = v.v[2];
-    r[0] = v.v[3], r[1] = v.v[4], r[2] = 0;
+    r[0] = v.v[3], r[1] = v.v[4], r[2] = g_mode == 3 ? g_fly_roll : 0;
     *(float*)(setup + OFF_FOV) = v.v[5];
   }
   {
@@ -340,13 +432,11 @@ static int patch(void) {
 /* X-ray colours, as HLAE's mirv_colors: the glow colour setter stores RGBA (packed a,b,g,r) at +0x40, then
  * notifies the object at +0x18. CS2's own T and CT x-ray colours are swapped for ours; other glows pass through. */
 #define GLOW_PATTERN "39 77 40 74 03 89 77 40 48 8B 7F 18 48 85 FF 74 ?? E9"
-#define GLOW_T_DEFAULT 0x56AFE0u
-#define GLOW_CT_DEFAULT 0xDD9B72u
 static void (*g_glow_notify)(void*, uint32_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 static void on_set_glow(unsigned char* prop, uint32_t color, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5) {
   uint32_t rgb = color & 0xFFFFFFu;
-  if (g_glow_on && rgb == GLOW_T_DEFAULT) color = (color & 0xFF000000u) | g_glow_t;
-  else if (g_glow_on && rgb == GLOW_CT_DEFAULT) color = (color & 0xFF000000u) | g_glow_ct;
+  volatile uint32_t* ours = !g_glow_on ? NULL : rgb == GLOW_T_DEFAULT ? &g_glow_t : rgb == GLOW_CT_DEFAULT ? &g_glow_ct : NULL;
+  if (ours) color = *ours >> 24 ? *ours : (color & 0xFF000000u) | *ours;
   *(uint32_t*)(prop + 0x40) = color;
   void* child = *(void**)(prop + 0x18);
   if (child) g_glow_notify(child, color, a2, a3, a4, a5);
