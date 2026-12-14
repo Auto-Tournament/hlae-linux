@@ -185,12 +185,8 @@ static inline int campath_attr(const char* el, const char* end, const char* name
 
 /* HLAE's campath XML: <campath><points><p t x y z fov rx ry rz qw qx qy qz/>. 0 if unreadable. */
 static inline int campath_load(campath* p, const char* path) {
-  FILE* f = fopen(path, "rb");
-  if (!f) return 0;
-  static char buf[1 << 20];
-  size_t n = fread(buf, 1, sizeof buf - 1, f);
-  fclose(f);
-  buf[n] = 0;
+  const char* buf = con_file(path);
+  if (!buf) return 0;
   campath next = {0};
   for (const char* el = strstr(buf, "<p "); el; el = strstr(el + 3, "<p ")) {
     const char* end = strchr(el, '>');

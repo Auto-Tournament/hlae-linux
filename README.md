@@ -12,7 +12,7 @@
 <br />
 
 > [!CAUTION]
-> Early days. Only the camera works so far: a fixed or moving view, `mirv_campath`, a free camera and x-ray outlines. Everything else from HLAE is still to come (see [PORT.md](PORT.md)).
+> Early days. Only the camera works so far: a fixed or moving view, `mirv_campath`, a free camera on keyboard and mouse and x-ray outlines. Everything else from HLAE is still to come (see [PORT.md](PORT.md)).
 
 [HLAE](https://github.com/advancedfx/advancedfx) is the movie-making and broadcast toolkit for Counter-Strike, and it only runs on Windows. This repo brings its CS2 side to Linux, one piece at a time.
 
@@ -24,7 +24,7 @@ This is not an official HLAE project and isn't affiliated with advancedfx. It's 
 
 - Take over the spectator's view: hold a fixed camera, or ease from one view to another
 - `mirv_campath` as in HLAE: keyframes on the game clock, smooth position, rotation and FOV, and HLAE's campath XML for save and load
-- A free camera that starts from whatever is on screen
+- HLAE's free camera (`mirv_input`) on keyboard and mouse, starting from whatever is on screen
 - X-ray outlines in your own T and CT colours
 - Run console commands in the game from outside it, or at a demo tick or game time with `mirv_cmd`
 - Read the game time on screen
@@ -38,11 +38,12 @@ You need Docker. `build.sh` builds in Valve's Steam Runtime (sniper) SDK, so the
 ./build.sh
 ```
 
-That gives you `liboacam.so`. The campath maths, the tick schedule and the command handling have their own tests, which run anywhere:
+That gives you `liboacam.so`. The campath maths, the tick schedule, the free camera and the command handling have their own tests, which run anywhere:
 
 ```bash
 cc -std=c11 -Wall -Wextra -o campath_test campath_test.c -lm && ./campath_test
 cc -std=c11 -Wall -Wextra -o cmdsched_test cmdsched_test.c -lm && ./cmdsched_test
+cc -std=c11 -Wall -Wextra -o input_test input_test.c -lm && ./input_test
 cc -std=c11 -Wall -Wextra -o oacam_test oacam_test.c -lpthread -lm -ldl && ./oacam_test
 ```
 
@@ -66,8 +67,8 @@ echo "cam 0 0 128 10 90 90" | nc -u -w0 127.0.0.1 27999
 | --- | --- |
 | `cam x y z pitch yaw fov` | Hold this view |
 | `path secs x1 y1 z1 p1 y1 f1 x2 y2 z2 p2 y2 f2` | Ease from the first view to the second |
-| `fly [fwd right up pitch yaw]` | Free camera from the view on screen; rates in units/s and degrees/s |
-| `off` | Give the view back to the game |
+| `fly [fwd right up pitch yaw]` | The free camera (`mirv_input camera`) from the view on screen; the rates, in units/s and degrees/s along the camera's axes, move it on top of the keys |
+| `off` | Give the view back to the game; ends the free camera |
 | `exec <console commands>` | Run them in the game, as the console would |
 | `time` | Replies `time <curtime>`, the game time on screen |
 | `campath add [t x y z pitch yaw roll fov]` | Add a key; with no numbers, the view on screen at the current game time |
@@ -89,12 +90,33 @@ The commands above keep their names. HLAE's names work too, with HLAE's words, o
 | --- | --- |
 | `mirv_campath ...` | `campath ...` |
 | `mirv_cmd ...` | `cmd ...` |
-| `mirv_input camera` | `fly` with no rates: a free camera from the view on screen |
+| `mirv_input camera` | `fly` with no rates: the free camera from the view on screen, on keyboard and mouse |
 | `mirv_input end` | `off` |
-| `mirv_input position <x> <y> <z>`, `angles <pitch> <yaw> <roll>`, `fov <fov>` | Move that camera; `*` keeps a value |
+| `mirv_input position <x> <y> <z>`, `angles <pitch> <yaw> <roll>`, `fov <fov>` | Move the free camera, or set the view for one frame without it; `*` keeps a value |
+| `mirv_input fov real <fov>` | The same, with `<fov>` the FOV across the screen's real width (CS2 widens FOVs from 4:3) |
+| `mirv_input cfg ...` | HLAE's settings: `msens`, `ksens`, the key and mouse speeds, `mouseMoveSupport`, `offsetMode`, `smooth ...`, `rotLocalSpace`, `stepFactor` |
+| `mirv_input mem store\|use\|remove\|print\|clear\|save\|load ...` | Named views; `save` and `load` use HLAE's XML |
 | `mirv_colors glow t\|ct <colour>` | One team's colour of `glow RRGGBB RRGGBB`. `<colour>` is `default`, `red`, `green`, `blue`, `yellow`, `cyan`, `magenta`, `white`, `black` or `<r> <g> <b> <a>`; a colour turns the x-ray colours on, as `glow` does |
 
-`cam`, `path`, `time`, `exec` and `glow on|off` have no HLAE counterpart in CS2. Not here yet: `mirv_input fov real`, HLAE's keyboard and mouse control of the camera, and `mirv_colors trails`, `smokes` and `teamid`.
+`cam`, `path`, `time`, `exec` and `glow on|off` have no HLAE counterpart in CS2. Not here yet: `mirv_colors trails`, `smokes` and `teamid`.
+
+### Keyboard and mouse
+
+While the free camera is on, it takes HLAE's keys from the game (by their place on a US keyboard); other keys still reach the game. It waits while the console is open, the game window isn't focused or no frames are drawn (out of the map), and it holds the mouse in the window.
+
+| Key | What it does |
+| --- | --- |
+| `W` `S`, numpad `8` `2` | Forward, back |
+| `A` `D`, numpad `4` `6` | Left, right |
+| `R` `F`, numpad `9` `3` | Up, down |
+| Arrow keys | Look that way |
+| `X` `Z`, numpad `.` `0` | Roll |
+| `PageDown` `PageUp`, numpad `1` `7` | Widen, narrow the FOV |
+| `+` `-`, numpad `+` `-` | Faster, slower (by `stepFactor` twice) |
+| `Home`, numpad `5` | Level the view, FOV 90 and normal speed |
+| `Esc` | `mirv_input end` |
+| `Ctrl` | Once it is up, the next key goes to the game |
+| Mouse | Look around. With `mirv_input cfg mouseMoveSupport 1`, the left button and the mouse move forward and sideways, the right button up and sideways, and the wheel zooms |
 
 ## What's next
 
