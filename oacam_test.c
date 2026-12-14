@@ -2,6 +2,8 @@
    The library only switches on inside cs2, so a test can include it and send it commands. */
 #include "oacam.c"
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 
 static const char* h(const char* line) {
@@ -34,6 +36,57 @@ static void* fake_focus(void) { return &g_window; }
 static bool fake_relative(void* w) { return (void)w, g_relative; }
 static bool fake_set_relative(void* w, bool on) { return (void)w, ++g_sets, g_relative = on, true; }
 
+/* The game's side of the colour hooks. */
+static int g_updates;
+static int g_pt[4];
+static float g_cpv[4][3];
+static bool fake_update(void* mgr, int idx, int cp, const float* v, float delay) {
+  assert(mgr == (void*)g_pt && idx == 7 && delay == 0 && g_updates < 4);
+  g_pt[g_updates] = cp, memcpy(g_cpv[g_updates++], v, sizeof g_cpv[0]);
+  return true;
+}
+static void fake_draw(unsigned char* ent, bool b) {
+  (void)b;
+  *(int*)(ent + g_trail_at) = 7; /* the game makes the trail */
+}
+static void* fake_particles(void) { return g_pt; }
+static int g_smoke_applied;
+static void fake_apply_smoke(unsigned char* ent) { (void)ent, ++g_smoke_applied; }
+static unsigned char g_cb[SMOKE_CB_SIZE];
+static int g_unlocked;
+static void* fake_lock(void* ctx, uint32_t size, void** out) { return (void)ctx, *out = g_cb, (void*)(uintptr_t)size; }
+static void fake_unlock(void* ctx, void* h, uint32_t size) { (void)ctx, (void)h, (void)size, ++g_unlocked; }
+static void* g_fake_vt[34];
+static void fake_render_smokes(void* a, void* ctx, void* c, void* d, void* e, void* f) {
+  (void)a, (void)c, (void)d, (void)e, (void)f;
+  void** vt = *(void***)ctx;
+  void* out;
+  void* h = ((void* (*)(void*, uint32_t, void**))vt[32])(ctx, SMOKE_CB_SIZE, &out);
+  *(int*)(g_cb + SMOKE_CB_COUNT) = 2;
+  for (int i = 0; i < 3; ++i) *(float*)(g_cb + SMOKE_CB_FADE + 16 * i) = 0.5f;
+  ((void (*)(void*, void*, uint32_t))vt[33])(ctx, h, SMOKE_CB_SIZE);
+}
+static unsigned char g_washes[4][0x18];
+static bool fake_parse(void* self, uint8_t a, const char* v) {
+  (void)a;
+  *(uint32_t*)((unsigned char*)self + WASH_COLOR) = strcmp(v, "#eabe54") ? 0xFFFAC896u : 0xFF54BEEAu;
+  return true;
+}
+static void fake_clone(void* self, void* target) { memcpy((unsigned char*)target + WASH_COLOR, (unsigned char*)self + WASH_COLOR, 4); }
+static int fake_load(void* self, const char* path, uint8_t f) { /* panorama, through our Parse and Clone hooks */
+  (void)self, (void)f;
+  if (strstr(path, "hudreticle")) {
+    on_wash_parse(g_washes[0], 0, "#eabe54"), on_wash_parse(g_washes[1], 0, "rgb(150, 200, 250)");
+    on_wash_clone(g_washes[1], g_washes[2]);
+  } else {
+    on_wash_parse(g_washes[3], 0, "#eabe54");
+  }
+  return 1;
+}
+static uint32_t wash(int i) { return *(uint32_t*)(g_washes[i] + WASH_COLOR); }
+static void* (*g_fake_orig)(void);
+static void* fake_hook(void) { return (unsigned char*)g_fake_orig() + 1; }
+
 int main(void) {
   /* mirv_input position|angles take three values; `*` keeps one. */
   double x = 1, y = 2, z = 3;
@@ -44,10 +97,11 @@ int main(void) {
 
   /* mirv_colors: a name or <r> <g> <b> <a>, packed a,b,g,r. */
   uint32_t c = 0;
-  assert(con_color(" Cyan", &c) && c == 0xFFFFFF00u);
-  assert(con_color(" 224 175 86 128", &c) && c == 0x8056AFE0u);
-  assert(con_color(" 256 0 0 255", &c) && c == 0xFF000000u); /* (uint8_t)atoi, as HLAE */
-  assert(!con_color(" pink", &c) && !con_color(" 1 2 3", &c) && !con_color(" default", &c));
+  assert(con_color(" Cyan", 4, &c) && c == 0xFFFFFF00u);
+  assert(con_color(" 224 175 86 128", 4, &c) && c == 0x8056AFE0u);
+  assert(con_color(" 256 0 0 255", 4, &c) && c == 0xFF000000u); /* (uint8_t)atoi, as HLAE */
+  assert(!con_color(" pink", 4, &c) && !con_color(" 1 2 3", 4, &c) && !con_color(" default", 4, &c));
+  assert(con_color(" 1 2 3", 3, &c) && c == 0xFF030201u && !con_color(" 1 2 3 4", 3, &c)); /* smokes: <r> <g> <b> */
 
   /* HLAE's names reach the same handlers as the old ones. */
   g_in.last = (campath_view){10, 20, 30, 5, 90, 7, 75};
@@ -198,6 +252,97 @@ int main(void) {
   poll_commands();
   char reply[16] = "";
   assert(recv(me, reply, sizeof reply - 1, 0) == 2 && !strcmp(reply, "ok"));
+
+  /* mirv_colors' replies, in HLAE's words. */
+  assert(strstr(h("mirv_colors"), "mirv_colors glow [...] - Control glow colors.\n") &&
+         strstr(h("mirv_colors"), "mirv_colors teamid [...] - Control team id overhead colors.\n"));
+  assert(strstr(h("mirv_colors smokes"), "color in RGB format") && !strstr(h("mirv_colors smokes"), "width"));
+  assert(strstr(h("mirv_colors trails"), "trails width <f>") && strstr(h("mirv_colors trails x"), "RGBA format"));
+  assert(strstr(h("mirv_colors trails width"), "Current value: 1.0") && strstr(h("mirv_colors trails t"), "Current value: default"));
+
+  /* trails: with spec_show_xray on, a team's colour goes on point 16 and HLAE's lifetime, width and alpha on 3. */
+  static unsigned char ent[0x1400], xray_rec[0x60];
+  unsigned char* xray_ref[2] = {NULL, xray_rec};
+  g_team_at = 0x557, g_trail_at = 0x1288, g_xray = (unsigned char*)xray_ref;
+  g_draw_stuff = fake_draw, g_particles = fake_particles, g_update_particle = fake_update;
+  ent[0x557] = 3, ent[CAN_TRAIL] = 1, *(int*)(ent + g_trail_at) = -1;
+  on_draw_stuff(ent, 0);
+  assert(g_updates == 0); /* no colour and the default width: the game's trail */
+  h("mirv_colors trails ct 0 255 0 128");
+  assert(strstr(h("mirv_colors trails ct"), "Current value: 0 255 0 128"));
+  on_draw_stuff(ent, 0);
+  assert(g_updates == 0); /* x-ray off */
+  xray_rec[0x58] = 1;
+  on_draw_stuff(ent, 0);
+  assert(g_updates == 2 && g_pt[0] == 16 && g_cpv[0][1] == 255 && g_cpv[0][0] == 0 && g_pt[1] == 3);
+  assert(g_cpv[1][0] == 4 && g_cpv[1][1] == 1 && near(g_cpv[1][2], 128 / 255.0));
+  h("mirv_colors trails width 2.5");
+  ent[0x557] = 2, g_updates = 0;
+  on_draw_stuff(ent, 0);
+  assert(g_updates == 1 && g_pt[0] == 3 && g_cpv[0][1] == 2.5f && g_cpv[0][2] == 1); /* T keeps its colour */
+  h("mirv_colors trails ct default");
+  h("mirv_colors trails width 1");
+  ent[0x557] = 3, g_updates = 0;
+  on_draw_stuff(ent, 0);
+  assert(g_updates == 0);
+
+  /* smokes: the team's colour goes into m_vSmokeColor, 0-255 floats, before the game's ApplySmokeProps. */
+  g_apply_smoke = fake_apply_smoke;
+  float* smoke = (float*)(ent + SMOKE_COLOR);
+  smoke[0] = 9;
+  on_apply_smoke(ent);
+  assert(g_smoke_applied == 1 && smoke[0] == 9);
+  h("mirv_colors smokes ct 10 20 30");
+  assert(strstr(h("mirv_colors smokes ct"), "Current value: 10 20 30\n"));
+  on_apply_smoke(ent);
+  assert(g_smoke_applied == 2 && smoke[0] == 10 && smoke[1] == 20 && smoke[2] == 30);
+  /* and each smoke's fade, between the render context's Lock and Unlock, which hook themselves in on first use */
+  void* ctx[1] = {g_fake_vt};
+  g_fake_vt[32] = (void*)fake_lock, g_fake_vt[33] = (void*)fake_unlock;
+  g_render_smokes = fake_render_smokes;
+  h("mirv_colors smokes ct default");
+  on_render_smokes(NULL, ctx, NULL, NULL, NULL, NULL);
+  assert(g_fake_vt[32] == (void*)fake_lock && *(float*)(g_cb + SMOKE_CB_FADE) == 0.5f && g_unlocked == 1);
+  h("mirv_colors smokes t blue");
+  on_render_smokes(NULL, ctx, NULL, NULL, NULL, NULL);
+  assert(g_fake_vt[32] == (void*)on_lock && g_fake_vt[33] == (void*)on_unlock && g_render_nvt == 1 && g_unlocked == 2);
+  assert(*(float*)(g_cb + SMOKE_CB_FADE) == 0 && *(float*)(g_cb + SMOKE_CB_FADE + 16) == 0 && *(float*)(g_cb + SMOKE_CB_FADE + 32) == 0.5f);
+  assert(!g_smoke_pass && on_lock(ctx, SMOKE_CB_SIZE, (void*[1]){0}) && !g_smoke_handle); /* outside RenderSmokes */
+
+  /* teamid: the wash colours hudreticle.xml parses from the team colours, and their clones, take the team's colour,
+     also when it was set before the HUD loaded. */
+  g_load_layout = fake_load, g_wash_parse = fake_parse, g_wash_clone = fake_clone;
+  h("mirv_colors teamid t 255 0 0 255");
+  on_load_layout(NULL, "panorama/layout/hud/hudreticle.xml", 0);
+  assert(g_nwash[0] == 1 && g_nwash[1] == 2 && wash(0) == 0xFF0000FFu && wash(1) == 0xFFFAC896u && wash(2) == 0xFFFAC896u);
+  h("mirv_colors teamid ct cyan");
+  assert(wash(1) == 0xFFFFFF00u && wash(2) == 0xFFFFFF00u && wash(0) == 0xFF0000FFu);
+  on_load_layout(NULL, "panorama/layout/hud/hudscoreboard.xml", 0);
+  assert(g_nwash[0] == 1 && wash(3) == 0xFF54BEEAu); /* other layouts keep theirs */
+  h("mirv_colors teamid t default");
+  assert(wash(0) == 0xFF54BEEAu && strstr(h("mirv_colors teamid t"), "Current value: default"));
+
+  /* detour: a prologue with a rip-relative lea, as LoadFromFile's, runs in the trampoline and goes on in place. */
+  unsigned char* fn = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  memcpy(fn, (const unsigned char[]){0x55, 0x48, 0x8d, 0x05, 0x00, 0x01, 0x00, 0x00, /* push rbp; lea rax,[rip+0x100] */
+                                     0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x5f, 0x5d, 0xc3}, /* mov rbp,rsp; push r15; pop r15; pop rbp; ret */
+         17);
+  void* (*f)(void) = (void* (*)(void))fn;
+  assert(f() == fn + 0x108);
+  assert(detour(fn, 13, (const void*)fake_hook, 1, &g_fake_orig) && fn[0] == 0x48 && fn[12] == 0x90 && fn[13] == 0x41);
+  assert(f() == fn + 0x109);
+
+  /* swap_slot on real RELRO, as the game's vtables: the one slot holding fn is swapped and sealed again; a
+     function in more than one slot is refused. */
+  static void* const vt[3] = {(void*)poll_commands, (void*)now, (void*)now};
+  struct find self = {.addr = (uintptr_t)vt};
+  int zero = open("/dev/zero", O_RDONLY);
+  assert(dl_iterate_phdr(find_lib, &self) && read(zero, (void*)vt, 1) == -1 && errno == EFAULT); /* sealed */
+  void* was = NULL;
+  assert(swap_slot(&self, (void*)poll_commands, (const void*)now, &was, "test") && was == (void*)poll_commands);
+  assert(*(void* volatile*)&vt[0] == (void*)now && read(zero, (void*)vt, 1) == -1 && errno == EFAULT);
+  assert(!swap_slot(&self, (void*)now, (const void*)poll_commands, &was, "test") && *(void* volatile*)&vt[1] == (void*)now);
+  close(zero);
   puts("oacam ok");
   return 0;
 }

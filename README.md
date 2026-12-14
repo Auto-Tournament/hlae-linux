@@ -97,8 +97,11 @@ The commands above keep their names. HLAE's names work too, with HLAE's words, o
 | `mirv_input cfg ...` | HLAE's settings: `msens`, `ksens`, the key and mouse speeds, `mouseMoveSupport`, `offsetMode`, `smooth ...`, `rotLocalSpace`, `stepFactor` |
 | `mirv_input mem store\|use\|remove\|print\|clear\|save\|load ...` | Named views; `save` and `load` use HLAE's XML |
 | `mirv_colors glow t\|ct <colour>` | One team's colour of `glow RRGGBB RRGGBB`. `<colour>` is `default`, `red`, `green`, `blue`, `yellow`, `cyan`, `magenta`, `white`, `black` or `<r> <g> <b> <a>`; a colour turns the x-ray colours on, as `glow` does |
+| `mirv_colors trails t\|ct <colour>`, `trails width <f>` | The grenade trails x-ray shows: one team's colour, alpha included, and their width (default 1.0) |
+| `mirv_colors smokes t\|ct <colour>` | One team's smoke colour, from the next smoke on. `<colour>` is `default`, a name or `<r> <g> <b>` |
+| `mirv_colors teamid t\|ct <colour>` | One team's colour of the team ids over the players' heads |
 
-`cam`, `path`, `time`, `exec` and `glow on|off` have no HLAE counterpart in CS2. Not here yet: `mirv_colors trails`, `smokes` and `teamid`.
+`cam`, `path`, `time`, `exec` and `glow on|off` have no HLAE counterpart in CS2. `default` gives a colour back to the game.
 
 ### Keyboard and mouse
 
