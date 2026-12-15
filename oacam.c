@@ -279,7 +279,7 @@ static void* g_sdl_next_data;
 static void* (*g_sdl_focus)(void);               /* SDL_GetKeyboardFocus */
 static bool (*g_sdl_relative)(void*);            /* SDL_GetWindowRelativeMouseMode */
 static bool (*g_sdl_set_relative)(void*, bool);  /* SDL_SetWindowRelativeMouseMode */
-static void* g_ui;                               /* IGameUIService: mirv_input waits while the console is open */
+static bool (*g_sdl_text)(void*);                /* SDL_TextInputActive: mirv_input waits while the console has the keys */
 static double g_frame_at;                        /* when view_frame last ran */
 
 /* HLAE's window procedure hook as an SDL event filter: mirv_input sees each event before the game and keeps the
@@ -360,7 +360,10 @@ static int on_setup_view(unsigned char* setup) {
   static double at;
   double t = now(), dt = at ? fmin(t - at, 0.1) : 0; /* a stall must not throw the camera across the map */
   at = t;
-  int console = g_ui && (*(bool (***)(void*))g_ui)[25](g_ui); /* IGameUIService::Con_IsVisible, HLAE's slot */
+  /* HLAE asks IGameUIService::Con_IsVisible (slot 25), which is always false in Linux CS2; the console's text input
+     is on in SDL exactly while it is open. */
+  void* window = g_sdl_text && g_sdl_focus ? g_sdl_focus() : NULL;
+  int console = window && g_sdl_text(window);
   sdl_mouse(view_frame(setup, dt, console));
   void* engine = *g_engine_slot;
   /* ISource2EngineToClient::ExecuteClientCmd, slot 51 (HLAE's cdll_int.h); IsPlayingDemo is 42. */
@@ -486,11 +489,8 @@ static void find_globals(void) {
   if (!g_globals_slot) fprintf(stderr, "oacam: SetGlobals not recognised, no game time\n");
 }
 
-/* SDL3, which CS2 loads from its bin folder before the client, and the console's state. */
+/* SDL3, which CS2 loads from its bin folder before the client: input, and the console's state. */
 static void hook_input(void) {
-  void* engine2 = dlopen("libengine2.so", RTLD_NOW | RTLD_NOLOAD);
-  void* (*create)(const char*, int*) = engine2 ? (void* (*)(const char*, int*))dlsym(engine2, "CreateInterface") : NULL;
-  g_ui = create ? create("GameUIService_001", NULL) : NULL;
   void* sdl = dlopen("libSDL3.so.0", RTLD_NOW | RTLD_NOLOAD);
   bool (*get)(sdl_filter*, void**) = sdl ? (bool (*)(sdl_filter*, void**))dlsym(sdl, "SDL_GetEventFilter") : NULL;
   void (*set)(sdl_filter, void*) = sdl ? (void (*)(sdl_filter, void*))dlsym(sdl, "SDL_SetEventFilter") : NULL;
@@ -499,11 +499,12 @@ static void hook_input(void) {
     return;
   }
   g_sdl_focus = (void* (*)(void))dlsym(sdl, "SDL_GetKeyboardFocus");
+  g_sdl_text = (bool (*)(void*))dlsym(sdl, "SDL_TextInputActive");
   g_sdl_relative = (bool (*)(void*))dlsym(sdl, "SDL_GetWindowRelativeMouseMode");
   if (g_sdl_focus && g_sdl_relative) g_sdl_set_relative = (bool (*)(void*, bool))dlsym(sdl, "SDL_SetWindowRelativeMouseMode");
   if (!get(&g_sdl_next, &g_sdl_next_data)) g_sdl_next = NULL;
   set(on_sdl_event, NULL);
-  fprintf(stderr, "oacam: mirv_input on SDL's event filter%s%s\n", g_sdl_next ? ", before the game's" : "", g_ui ? "" : ", no console state");
+  fprintf(stderr, "oacam: mirv_input on SDL's event filter%s%s\n", g_sdl_next ? ", before the game's" : "", g_sdl_text ? "" : ", no console state");
 }
 
 static void* waiter(void* arg) {

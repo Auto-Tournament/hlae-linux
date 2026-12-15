@@ -36,7 +36,7 @@ Source: https://github.com/advancedfx/advancedfx, MIT (see THIRD_PARTY.md).
    cubic interpolation, save and load. It's plain C++ and ports almost as is. It
    plugs into the SetUpView override we already have.
 3. **mirv_input and mirv_camio.** A free camera, plus camera import and export.
-   `mirv_input` done (2026-12-14): all of `shared/MirvInput.cpp` in `input.h` (`camera`, `end`, `position`, `angles`, `fov` and `fov real`, `cfg`, `mem`), with HLAE's keys and mouse from SDL3's event filter, the console's state from `IGameUIService` (slot 25) and the view's size from the CViewSetup. `fly` is its camera with constant rates on top. Still to port: `mirv_camio`.
+   `mirv_input` done (2026-12-14): all of `shared/MirvInput.cpp` in `input.h` (`camera`, `end`, `position`, `angles`, `fov` and `fov real`, `cfg`, `mem`), with HLAE's keys and mouse from SDL3's event filter, the console's state from SDL's text input (HLAE's `IGameUIService::Con_IsVisible`, slot 25, is always false here) and the view's size from the CViewSetup. `fly` is its camera with constant rates on top. Still to port: `mirv_camio`.
 4. **mirv_fov, mirv_time.** Small. They need the game clock and the FOV hook.
 5. **Game-side looks:** `mirv_deathmsg`, `mirv_replace_name`, `mirv_colors`,
    `mirv_glow`, `mirv_noflash`, `mirv_viewmodel`, `mirv_sky`, `mirv_fix`. Each one
