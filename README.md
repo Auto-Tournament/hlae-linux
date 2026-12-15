@@ -99,7 +99,7 @@ The commands above keep their names. HLAE's names work too, with HLAE's words, o
 | `mirv_colors glow t\|ct <colour>` | One team's colour of `glow RRGGBB RRGGBB`. `<colour>` is `default`, `red`, `green`, `blue`, `yellow`, `cyan`, `magenta`, `white`, `black` or `<r> <g> <b> <a>`; a colour turns the x-ray colours on, as `glow` does |
 | `mirv_colors trails t\|ct <colour>`, `trails width <f>` | The grenade trails x-ray shows: one team's colour, alpha included, and their width (default 1.0) |
 | `mirv_colors smokes t\|ct <colour>` | One team's smoke colour, from the next smoke on. `<colour>` is `default`, a name or `<r> <g> <b>` |
-| `mirv_colors teamid t\|ct <colour>` | One team's colour of the team ids over the players' heads |
+| `mirv_colors teamid t\|ct <colour>` | One team's colour of the team ids over the players' heads, which CS2 shows in team colours with `cl_teamid_overhead_colors_show 0` (else each player's own) |
 
 `cam`, `path`, `time`, `exec` and `glow on|off` have no HLAE counterpart in CS2. `default` gives a colour back to the game.
 
