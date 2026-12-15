@@ -4,9 +4,9 @@
  * mirv_streams for liboacam, the part that records the game's screen (HLAE's `mirv_streams record screen`): record
  * name, fps, start and end, the screen's enabled, settings and name, and FFmpeg settings (HLAE's afxFfmpeg* presets
  * and `settings add ffmpeg`). capture.c, a Vulkan layer in the same library, copies every frame the game presents
- * and pipes it to FFmpeg. Normal, depth and HUD streams, samplers, ffmpegEx and WAV audio are not ported, and the
- * record fps must be set: unlike HLAE, it does not fall back to host_framerate. No CS2 here, so streams_test.c
- * runs it on any machine.
+ * and pipes it to FFmpeg; with record startMovieWav, oacam.c has the game's own startmovie write the take's audio.wav.
+ * Normal, depth and HUD streams, samplers and ffmpegEx are not ported, and the record fps must be set: unlike HLAE,
+ * it does not fall back to host_framerate. No CS2 here, so streams_test.c runs it on any machine.
  */
 #pragma once
 #include "console.h"
@@ -28,6 +28,7 @@ typedef struct {
   char name[STREAMS_PATH]; /* {RECORD_PATH} */
   char screen_name[64];    /* {STREAM_NAME} of the screen recording */
   int screen;              /* record screen enabled */
+  int wav;                 /* record startMovieWav: the take's audio.wav, from the game's startmovie */
   int setting;             /* the screen's settings: an index into settings */
   double fps;              /* record fps; 0 is default */
   int recording;
@@ -40,7 +41,7 @@ typedef struct {
 /* HLAE's built-in settings (shared/RecordingSettings.cpp). afxClassic writes TGA images, here through FFmpeg. */
 #define STREAMS_PRESET(name, options, file) {name, options " {QUOTE}{AFX_OUTPUT_FILE}{QUOTE}", "{STREAM_PATH}/" file}
 #define STREAMS_INIT                                                                                                   \
-  {.lock = PTHREAD_MUTEX_INITIALIZER, .name = "untitled_rec", .screen_name = "screen", .n = 15,                        \
+  {.lock = PTHREAD_MUTEX_INITIALIZER, .name = "untitled_rec", .screen_name = "screen", .wav = 1, .n = 15,                        \
    .settings = {                                                                                                       \
        STREAMS_PRESET("afxClassic", "-f image2 -start_number 0", "%05d.tga"),                                         \
        STREAMS_PRESET("afxFfmpeg", "-c:v libx264 -preset slow -crf 22", "video.mp4"),                                 \
@@ -196,6 +197,9 @@ static inline void streams_record(streams* s, const char* p, char* out, size_t s
     else con_say(out, size, "mirv_streams record fps default|<fValue>\nCurrent value: default\n");
   } else if (con_is(w, "screen")) {
     streams_record_screen(s, rest, out, size);
+  } else if (con_is(w, "startMovieWav")) {
+    if (v[0]) s->wav = atoi(v) != 0;
+    else con_say(out, size, "mirv_streams record startMovieWav 0|1 - Whether to record WAV audio (1) or not (0).\nCurrent value: %i.\n", s->wav);
   } else if (w[0]) {
     con_say(out, size, "AFXERROR: mirv_streams record %s is not on Linux yet.\n", w);
   } else {
@@ -203,7 +207,8 @@ static inline void streams_record(streams* s, const char* p, char* out, size_t s
                        "mirv_streams record start - Begin recording.\n"
                        "mirv_streams record end - End recording.\n"
                        "mirv_streams record fps [...] - Set the FPS to record at: host_framerate while recording.\n"
-                       "mirv_streams record screen [...] - Controls capturing the game content drawn to screen right before being presented.\n");
+                       "mirv_streams record screen [...] - Controls capturing the game content drawn to screen right before being presented.\n"
+                       "mirv_streams record startMovieWav [...] - Controls WAV audio recording.\n");
   }
 }
 

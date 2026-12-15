@@ -28,7 +28,7 @@ This is not an official HLAE project and isn't affiliated with advancedfx. It's 
 - X-ray outlines in your own T and CT colours
 - Run console commands in the game from outside it, or at a demo tick or game time with `mirv_cmd`
 - Read the game time on screen
-- Record the game's screen, frame by frame at a fixed rate, through FFmpeg (HLAE's `mirv_streams record screen`)
+- Record the game's screen, frame by frame at a fixed rate, through FFmpeg (HLAE's `mirv_streams record screen`), and the game's audio with it (`record startMovieWav`)
 - HLAE's command names (`mirv_campath`, `mirv_cmd`, `mirv_input`, `mirv_colors`, `mirv_streams`) next to the short ones, over UDP and in the game console
 
 ## Build
@@ -104,6 +104,7 @@ The commands above keep their names. HLAE's names work too, with HLAE's words, o
 | `mirv_colors teamid t\|ct <colour>` | One team's colour of the team ids over the players' heads, which CS2 shows in team colours with `cl_teamid_overhead_colors_show 0` (else each player's own) |
 | `mirv_streams record name <path>`, `record fps <fps>`, `record start`, `record end` | Record takes into `<path>/take0000`, `take0001` and on, with `host_framerate` at `<fps>` while recording |
 | `mirv_streams record screen enabled 0\|1`, `settings <name>`, `name <name>` | Whether the screen records, and how; see [Recording](#recording) |
+| `mirv_streams record startMovieWav 0\|1` | Whether the take records the game's audio to `audio.wav` (1, the default) |
 | `mirv_streams settings add ffmpeg <name> "<options>"`, `settings print` | An FFmpeg setting with HLAE's `{QUOTE}`, `{AFX_STREAM_PATH}` and `{AFX_OUTPUT_FILE}`, next to HLAE's `afxFfmpeg*` presets and `afxClassic` (TGA images, the default) |
 
 `cam`, `path`, `time`, `exec` and `glow on|off` have no HLAE counterpart in CS2. `default` gives a colour back to the game.
@@ -152,7 +153,9 @@ The screen is what the game shows, HUD included. For the camera view alone, run 
 cl_drawhud 0; cl_drawhud_force_deathnotices 0; cl_drawhud_force_radar 0; cl_drawhud_force_teamid_overhead 0; spec_show_xray 0; cl_trueview_show_status 0; cl_hud_telemetry_frametime_show 0; cl_hud_telemetry_ping_show 0; cl_hud_telemetry_net_misdelivery_show 0; cl_hud_telemetry_net_quality_graph_show 0; cl_hud_telemetry_serverrecvmargin_graph_show 0
 ```
 
-HLAE's other streams (normal, depth, HUD on black), its samplers and WAV audio need more of the renderer and are not ported yet.
+With `record startMovieWav 1`, the take's `audio.wav` is the game's own: liboacam runs `startmovie <key> wav` and `endmovie` with the take, as HLAE does (the console refuses them: CS2 keeps them for development), and opens the game's `<key>.wav` as the take's file. The game mixes it frame by frame, so it keeps time with the video. It needs a sound device: on a machine without one (the game logs `Device Sampling Rate: 0`), start CS2 with `SDL_AUDIO_DRIVER=dummy`. Each take leaves an empty folder in `game/csgo/movie`.
+
+HLAE's other streams (normal, depth, HUD on black) and its samplers need more of the renderer and are not ported yet.
 
 ## What's next
 

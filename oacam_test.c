@@ -84,6 +84,22 @@ static int fake_load(void* self, const char* path, uint8_t f) { /* panorama, thr
   return 1;
 }
 static uint32_t wash(int i) { return *(uint32_t*)(g_washes[i] + WASH_COLOR); }
+/* ICvar's FindCommand and DispatchConCommand; the dispatch reads the CCommand at the engine's offsets. */
+static char g_ran[256];
+static uint64_t fake_find(void* self, const char* name, bool dev) {
+  (void)self;
+  assert(!dev); /* startmovie and endmovie are development commands */
+  return !strcmp(name, "startmovie") ? 0x7 : !strcmp(name, "endmovie") ? 0x8 : 0xFFFF;
+}
+static void fake_dispatch(void* self, uint64_t handle, const int* context, const ccommand* c) {
+  (void)self;
+  int argc = *(const int*)((const char*)c + 0x438);
+  char* const* argv = *(char* const* const*)((const char*)c + 0x440);
+  size_t n = strlen(g_ran);
+  snprintf(g_ran + n, sizeof g_ran - n, "%u %d %d [%s]", (unsigned)handle, context[0], argc, c->args.fixed);
+  for (int i = 0; i < argc; ++i) n = strlen(g_ran), snprintf(g_ran + n, sizeof g_ran - n, " %s", argv[i]);
+  strcat(g_ran, ";");
+}
 static void* (*g_fake_orig)(void);
 static void* fake_hook(void) { return (unsigned char*)g_fake_orig() + 1; }
 
@@ -331,6 +347,35 @@ int main(void) {
   assert(strstr(h("mirv_streams record start"), "/take0000") && !strcmp(g_exec, "spec_mode 2;host_framerate 30"));
   h("mirv_streams record end");
   assert(!strcmp(g_exec, "spec_mode 2;host_framerate 30;host_framerate 0") && !oacam_streams.recording);
+
+  /* startMovieWav: the take's start and end run startmovie and endmovie through ICvar, and the game's <key>.wav
+     opens and stats as the take's audio.wav, also when the game reopens it after endmovie. */
+  static void* cvar_vt[21];
+  void* cvar[1] = {cvar_vt};
+  cvar_vt[17] = (void*)fake_find, cvar_vt[20] = (void*)fake_dispatch, g_cvar = cvar;
+  const char* key_wav = "/game/csgo/movie/2026_12_15_15_57_20/" WAV_KEY ".wav";
+  wav_sync();
+  assert(!g_ran[0] && wav_path(key_wav) == key_wav);
+  h("mirv_streams record start");
+  wav_sync(), wav_sync();
+  assert(!strcmp(g_ran, "7 0 3 [startmovie " WAV_KEY " wav] startmovie " WAV_KEY " wav;"));
+  char take_wav[128];
+  snprintf(take_wav, sizeof take_wav, "%s/take0001/audio.wav", rec);
+  assert(!strcmp(wav_path(key_wav), take_wav));
+  FILE* wav = fopen(key_wav, "w+b");
+  struct stat64 st;
+  assert(wav && fputs("RIFF", wav) >= 0 && !fclose(wav) && !__xstat64(1, key_wav, &st) && st.st_size == 4); /* CS2's stat */
+  h("mirv_streams record end");
+  g_ran[0] = 0, wav_sync();
+  assert(!strcmp(g_ran, "8 0 1 [endmovie] endmovie;"));
+  int fd = open(key_wav, O_RDWR);
+  assert(fd >= 0 && write(fd, "riff", 4) == 4 && !close(fd));
+  assert((wav = fopen(take_wav, "rb")) && fgetc(wav) == 'r' && !fclose(wav));
+  h("mirv_streams record startMovieWav 0"), h("mirv_streams record start");
+  g_ran[0] = 0, wav_sync();
+  assert(!g_ran[0]);
+  h("mirv_streams record end");
+  g_cvar = NULL;
   snprintf(line, sizeof line, "rm -r %s", rec);
   assert(!system(line));
   g_exec[0] = 0;
