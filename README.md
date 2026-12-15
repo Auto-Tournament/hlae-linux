@@ -153,7 +153,7 @@ The screen is what the game shows, HUD included. For the camera view alone, run 
 cl_drawhud 0; cl_drawhud_force_deathnotices 0; cl_drawhud_force_radar 0; cl_drawhud_force_teamid_overhead 0; spec_show_xray 0; cl_trueview_show_status 0; cl_hud_telemetry_frametime_show 0; cl_hud_telemetry_ping_show 0; cl_hud_telemetry_net_misdelivery_show 0; cl_hud_telemetry_net_quality_graph_show 0; cl_hud_telemetry_serverrecvmargin_graph_show 0
 ```
 
-With `record startMovieWav 1`, the take's `audio.wav` is the game's own: liboacam runs `startmovie <key> wav` and `endmovie` with the take, as HLAE does (the console refuses them: CS2 keeps them for development), and opens the game's `<key>.wav` as the take's file. The game mixes it frame by frame, so it keeps time with the video. It needs a sound device: on a machine without one (the game logs `Device Sampling Rate: 0`), start CS2 with `SDL_AUDIO_DRIVER=dummy`. Each take leaves an empty folder in `game/csgo/movie`.
+With `record startMovieWav 1`, the take's `audio.wav` is the game's own: liboacam runs `startmovie <key> wav framerate <record fps>` and `endmovie` with the take, as HLAE does (the console refuses them: CS2 keeps them for development), and opens the game's `<key>.wav` as the take's file. The game mixes it frame by frame, so it keeps time with the video. It needs a sound device: on a machine without one (the game logs `Device Sampling Rate: 0`), start CS2 with `SDL_AUDIO_DRIVER=dummy`. Each take leaves an empty folder in `game/csgo/movie`.
 
 HLAE's other streams (normal, depth, HUD on black) and its samplers need more of the renderer and are not ported yet.
 

@@ -358,7 +358,7 @@ int main(void) {
   assert(!g_ran[0] && wav_path(key_wav) == key_wav);
   h("mirv_streams record start");
   wav_sync(), wav_sync();
-  assert(!strcmp(g_ran, "7 0 3 [startmovie " WAV_KEY " wav] startmovie " WAV_KEY " wav;"));
+  assert(!strcmp(g_ran, "7 0 5 [startmovie " WAV_KEY " wav framerate 30] startmovie " WAV_KEY " wav framerate 30;"));
   char take_wav[128];
   snprintf(take_wav, sizeof take_wav, "%s/take0001/audio.wav", rec);
   assert(!strcmp(wav_path(key_wav), take_wav));

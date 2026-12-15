@@ -392,17 +392,18 @@ WAV_FOPEN(fopen64)
 WAV_STAT(__xstat, struct stat)
 WAV_STAT(__xstat64, struct stat64)
 
-/* Starts and ends the game's movie with the takes that record audio. The game thread, after this frame's
-   commands, so that host_framerate is the take's. */
+/* Starts and ends the game's movie with the takes that record audio, on the game thread. The movie steps the game
+   at its own framerate, 30 unless told: it gets the take's, as host_framerate is only queued this frame. */
 static void wav_sync(void) {
   pthread_mutex_lock(&oacam_streams.lock);
   unsigned take = oacam_streams.recording && oacam_streams.wav ? oacam_streams.take_id : 0;
-  char path[sizeof g_wav];
+  char path[sizeof g_wav], fps[32];
   snprintf(path, sizeof path, "%s/audio.wav", oacam_streams.take);
+  snprintf(fps, sizeof fps, "%g", oacam_streams.fps);
   pthread_mutex_unlock(&oacam_streams.lock);
   if (take == g_wav_take) return;
   if (g_wav_take) dispatch(1, (const char*[]){"endmovie"});
-  if (take) memcpy(g_wav, path, sizeof g_wav), dispatch(3, (const char*[]){"startmovie", WAV_KEY, "wav"});
+  if (take) memcpy(g_wav, path, sizeof g_wav), dispatch(5, (const char*[]){"startmovie", WAV_KEY, "wav", "framerate", fps});
   g_wav_take = take;
 }
 
