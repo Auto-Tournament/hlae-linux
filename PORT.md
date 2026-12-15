@@ -12,8 +12,10 @@ Source: https://github.com/advancedfx/advancedfx, MIT (see THIRD_PARTY.md).
 - **Hooks.** HLAE uses Microsoft Detours and byte patterns in `client.dll`.
   Here: an `LD_PRELOAD` library, patterns found again in the Linux
   binaries, and our own small patcher (inline jumps or call-site patches,
-  like the SetUpView one). The vtable layouts have matched so far
-  (`IsPlayingDemo` is slot 42 on both).
+  like the SetUpView one). The vtable slots match HLAE's (`IsPlayingDemo`
+  is slot 42 on both), except in classes with a virtual destructor: Linux
+  has two destructor slots where Windows has one, so the slots after it are
+  one higher (CDemoPlayer's `GetDemoTick` is 4 here, HLAE's 3).
 - **Interfaces.** HLAE gets engine interfaces from `CreateInterface`. The same
   exports exist in the Linux `.so` files, so `dlsym` gives them to us.
 - **Rendering.** Everything drawn or recorded goes through Direct3D 11 on

@@ -294,9 +294,10 @@ static int on_setup_view(unsigned char* setup) {
   /* ISource2EngineToClient::ExecuteClientCmd, slot 51 (HLAE's cdll_int.h); IsPlayingDemo is 42. */
   void (*execute)(void*, int, const char*, int, double, uint64_t) = (*(void (***)(void*, int, const char*, int, double, uint64_t))engine)[51];
   /* HLAE's command system tick: ISource2EngineToClient::GetDemoFile (slot 69), IDemoFile::GetDemoTick
-     (slot 3), plus the interpolation amount; 0 without a demo. Its time is curtime. */
+     plus the interpolation amount; 0 without a demo. Its time is curtime. The object is a CDemoPlayer, and
+     GetDemoTick is slot 4 here, HLAE's 3: Linux vtables start with two destructors, Windows ones with one. */
   void* demo = (*(void* (***)(void*))engine)[69](engine);
-  double tick = demo ? (*(int (***)(void*))demo)[3](demo) + (double)interp : 0;
+  double tick = demo ? (*(int (***)(void*))demo)[4](demo) + (double)interp : 0;
   cmdsched_due(&g_cmds, tick, g_curtime, g_due, sizeof g_due);
   for (const char* c = g_due; *c; c += strlen(c) + 1) execute(engine, 0, c, 1, NAN, 0);
   if (g_exec[0]) {
