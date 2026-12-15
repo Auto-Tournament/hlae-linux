@@ -22,6 +22,7 @@
  *   mirv_input cfg|position|angles|fov|mem ...    HLAE's mirv_input (input.h): fly is its camera, on keyboard and mouse
  *   mirv_colors glow t|ct default|<name>|<r> <g> <b> <a>   one team's x-ray colour, as glow RRGGBB RRGGBB sets both
  *   mirv_colors trails|teamid t|ct ..., smokes t|ct default|<name>|<r> <g> <b>, trails width <f>   HLAE's other colours
+ *   mirv_streams record name|fps|start|end|screen ..., settings add ffmpeg ...   HLAE's screen recording (streams.h, capture.c)
  * The keyboard and mouse come from SDL3's event filter, which keeps the camera's keys from the game.
  */
 #define _GNU_SOURCE
@@ -43,6 +44,7 @@
 #include "campath.h"
 #include "cmdsched.h"
 #include "input.h"
+#include "streams.h"
 
 /* CViewSetup fields, as HLAE reads them (same on Linux). The size is the unscaled one, still last frame's when
    the hook runs, as HLAE's LastWidth and LastHeight are. */
@@ -73,6 +75,7 @@ static int g_mode;                       /* 0 off, 1 hold, 2 path; fly is mirv_i
 static view_t g_a, g_b;
 static double g_t0, g_secs;
 static char g_exec[1024]; /* commands waiting for the game thread */
+streams oacam_streams = STREAMS_INIT; /* not static: capture.c, the Vulkan layer, records what it says */
 static void** g_globals_slot; /* where the client keeps its CGlobalVars pointer */
 static volatile float g_curtime = -1;
 static campath g_cp;
@@ -147,6 +150,15 @@ static void colors_console(const char* line, char* out, size_t size) {
   if (k == 3) teamid_apply();
 }
 
+/* Queues console commands for the game thread, which runs them after this frame's mirv_cmd ones. */
+static void exec_later(const char* cmds) {
+  size_t have = strlen(g_exec), add = strlen(cmds);
+  if (have + add + 2 < sizeof g_exec) {
+    if (have) g_exec[have++] = ';';
+    memcpy(g_exec + have, cmds, add + 1);
+  }
+}
+
 /* What follows `name` if `buf` starts with that word, else NULL. */
 static const char* after(const char* buf, const char* name) {
   size_t n = strlen(name);
@@ -194,12 +206,12 @@ static void handle(const char* buf, char* out, size_t outlen) {
     if (g_in.on || con_is(w, "end")) g_mode = 0; /* camera, as fly; end, as off */
   } else if ((rest = after(buf, "mirv_colors"))) {
     colors_console(rest, out, outlen);
+  } else if ((rest = after(buf, "mirv_streams"))) {
+    char later[64];
+    streams_console(&oacam_streams, rest, out, outlen, later, sizeof later);
+    if (later[0]) exec_later(later);
   } else if (!strncmp(buf, "exec ", 5)) {
-    size_t have = strlen(g_exec), add = strlen(buf + 5);
-    if (have + add + 2 < sizeof g_exec) {
-      if (have) g_exec[have++] = ';';
-      memcpy(g_exec + have, buf + 5, add + 1);
-    }
+    exec_later(buf + 5);
   }
   pthread_mutex_unlock(&g_in_lock);
 }
@@ -268,12 +280,13 @@ static void on_console(console_cb* self, void* ctx, const char* args) {
 }
 static void* g_console_vtable[] = {(void*)on_console};
 static console_cb g_console_cbs[] = {
-    {g_console_vtable, "mirv_campath"}, {g_console_vtable, "mirv_cmd"}, {g_console_vtable, "mirv_input"}, {g_console_vtable, "mirv_colors"}};
+    {g_console_vtable, "mirv_campath"}, {g_console_vtable, "mirv_cmd"}, {g_console_vtable, "mirv_input"}, {g_console_vtable, "mirv_colors"}, {g_console_vtable, "mirv_streams"}};
 static console_cmd g_console_cmds[] = {
     {"mirv_campath", "HLAE's campath on Linux. mirv_campath for usage.", 0, &g_console_cbs[0], 0x0101, 0, 1, 0},
     {"mirv_cmd", "HLAE's mirv_cmd on Linux: commands at demo ticks. mirv_cmd for usage.", 0, &g_console_cbs[1], 0x0101, 0, 1, 0},
     {"mirv_input", "HLAE's mirv_input on Linux: the free camera. mirv_input for usage.", 0, &g_console_cbs[2], 0x0101, 0, 1, 0},
-    {"mirv_colors", "HLAE's mirv_colors on Linux: x-ray, trail, smoke and team id colours. mirv_colors for usage.", 0, &g_console_cbs[3], 0x0101, 0, 1, 0}};
+    {"mirv_colors", "HLAE's mirv_colors on Linux: x-ray, trail, smoke and team id colours. mirv_colors for usage.", 0, &g_console_cbs[3], 0x0101, 0, 1, 0},
+    {"mirv_streams", "HLAE's mirv_streams on Linux: screen recording. mirv_streams for usage.", 0, &g_console_cbs[4], 0x0101, 0, 1, 0}};
 
 static void register_commands(void) {
   void* tier0 = dlopen("libtier0.so", RTLD_NOW | RTLD_NOLOAD);

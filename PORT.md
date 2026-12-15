@@ -46,5 +46,6 @@ Source: https://github.com/advancedfx/advancedfx, MIT (see THIRD_PARTY.md).
 6. **Entities and events:** `mirv_listentities`, the game event hooks, the schema
    system.
 7. **mirv_streams** (recording passes, depth and matte): a Vulkan rewrite.
+   `mirv_streams record screen` done (2026-12-15), in `streams.h` and `capture.c`: a Vulkan layer in the same library copies each presented swapchain image to host memory and pipes it to FFmpeg, with HLAE's command line, presets and replacements; `record fps` sets `host_framerate` while recording. Tested in CS2 (2026-12-15): 960x540 takes at 30 fps, also started and ended by `mirv_cmd addAtTick`; FFmpeg runs without the game's `LD_PRELOAD` and `LD_LIBRARY_PATH`. On Mesa Dozen, CS2 sometimes presents an image again without drawing it (its log says "looped for 21 iterations without a present event"), so a take repeats the last frame when an image comes back unchanged. Next: the normal stream before the UI, the HUD on black, depth, samplers and WAV audio.
 8. **Drawing the campath in the game** (`CampathDrawer`): Vulkan.
 9. **mirv_script** (HLAE's Rust/JS scripting) and ReShade.

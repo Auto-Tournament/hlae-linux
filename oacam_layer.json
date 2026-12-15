@@ -1,0 +1,11 @@
+{
+  "file_format_version": "1.0.0",
+  "layer": {
+    "name": "VK_LAYER_oacam_capture",
+    "type": "GLOBAL",
+    "library_path": "./liboacam.so",
+    "api_version": "1.3.0",
+    "implementation_version": "1",
+    "description": "liboacam: mirv_streams record screen"
+  }
+}
