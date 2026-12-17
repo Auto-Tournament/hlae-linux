@@ -22,16 +22,19 @@
  *   mirv_input cfg|position|angles|fov|mem ...    HLAE's mirv_input (input.h): fly is its camera, on keyboard and mouse
  *   mirv_colors glow t|ct default|<name>|<r> <g> <b> <a>   one team's x-ray colour, as glow RRGGBB RRGGBB sets both
  *   mirv_colors trails|teamid t|ct ..., smokes t|ct default|<name>|<r> <g> <b>, trails width <f>   HLAE's other colours
- *   mirv_streams record name|fps|start|end|screen ..., settings add ffmpeg ...   HLAE's screen recording (streams.h, capture.c)
+ *   mirv_streams record name|fps|start|end|screen|startMovieWav ..., settings add ffmpeg ...   HLAE's screen recording and its audio (streams.h, capture.c)
  * The keyboard and mouse come from SDL3's event filter, which keeps the camera's keys from the game.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <link.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -288,6 +291,8 @@ static console_cmd g_console_cmds[] = {
     {"mirv_colors", "HLAE's mirv_colors on Linux: x-ray, trail, smoke and team id colours. mirv_colors for usage.", 0, &g_console_cbs[3], 0x0101, 0, 1, 0},
     {"mirv_streams", "HLAE's mirv_streams on Linux: screen recording. mirv_streams for usage.", 0, &g_console_cbs[4], 0x0101, 0, 1, 0}};
 
+static void* g_cvar;
+
 static void register_commands(void) {
   void* tier0 = dlopen("libtier0.so", RTLD_NOW | RTLD_NOLOAD);
   if (!tier0) return;
@@ -300,6 +305,106 @@ static void register_commands(void) {
     size_t id = reg(cvar, &g_console_cmds[i], 0);
     if (g_msg) g_msg("liboacam: %s registered (%zu)\n", g_console_cmds[i].name, id);
   }
+  g_cvar = cvar;
+}
+
+/* tier1's CCommand, laid out as the engine reads it: startmovie takes the argument count at 0x438 and the array
+   at 0x440. Each buffer is a CUtlVector over fixed storage: size, then memory, count and grow flags. */
+typedef struct { int size; char* base; int alloc, grow; char fixed[512]; } cmd_chars;
+typedef struct {
+  int argv0_size;
+  cmd_chars args, argv;
+  struct { int size; char** base; int alloc, grow; char* fixed[64]; } list;
+} ccommand;
+_Static_assert(offsetof(ccommand, list) == 0x438 && offsetof(ccommand, list.base) == 0x440, "tier1's CCommand");
+
+/* Runs a command the console refuses: CS2 keeps startmovie and endmovie for development. HLAE runs them through
+   ICvar's FindCommand (slot 17) and DispatchConCommand (20), with a CCommand as tier1's constructor builds it.
+   The game thread only. */
+static void dispatch(int argc, const char* const* argv) {
+  if (!g_cvar) return;
+  uint64_t (*find)(void*, const char*, bool) = (*(uint64_t (***)(void*, const char*, bool))g_cvar)[17];
+  void (*run)(void*, uint64_t, const int*, const ccommand*) = (*(void (***)(void*, uint64_t, const int*, const ccommand*))g_cvar)[20];
+  uint64_t handle = find(g_cvar, argv[0], false); /* a ConCommandHandle: 16 bits, 0xFFFF for none */
+  if ((uint16_t)handle == 0xFFFF) {
+    if (g_msg) g_msg("liboacam: the game has no %s command\n", argv[0]);
+    return;
+  }
+  static ccommand c;
+  memset(&c, 0, sizeof c);
+  c.args = c.argv = (cmd_chars){.alloc = 512, .grow = INT32_MIN}; /* CUtlMemory's EXTERNAL_BUFFER_MARKER */
+  c.args.base = c.args.fixed, c.argv.base = c.argv.fixed;
+  c.list.base = c.list.fixed, c.list.alloc = 64, c.list.grow = INT32_MIN;
+  char *a = c.argv.fixed, *s = c.args.fixed;
+  for (int i = 0; i < argc; ++i) {
+    size_t n = strlen(argv[i]);
+    c.list.fixed[c.list.size++] = memcpy(a, argv[i], n + 1);
+    a += n + 1;
+    if (!i) c.argv0_size = (int)n + 1;
+    memcpy(s, argv[i], n), s += n;
+    *s++ = i + 1 < argc ? ' ' : 0;
+  }
+  const int context[2] = {0, 0}; /* CCommandContext: the first split-screen client, player slot 0 */
+  run(g_cvar, handle, context, &c);
+}
+
+/* HLAE's startMovieWav: `startmovie <key> wav` has the game record its audio, frame by frame, to <key>.wav, and
+   HLAE's file hooks open the take's audio.wav instead. Here the hooks are libc's, which the game's file code
+   calls through this LD_PRELOAD library: opening the file, and its stat after, or the game drops the file. HLAE
+   lets the game reopen it once after endmovie, to finish it, so the path stays until the next take. */
+#define WAV_KEY "advancedfx-802bb089-972b-4841-bdf3-5108175ab59d"
+static char g_wav[STREAMS_PATH + 32]; /* the take's audio.wav, once a take records audio */
+static unsigned g_wav_take;           /* the take the game's movie is recording, 0 for none */
+
+static const char* wav_path(const char* path) {
+  size_t n = g_wav[0] && path ? strlen(path) : 0, k = strlen(WAV_KEY ".wav");
+  return n >= k && !strcasecmp(path + n - k, WAV_KEY ".wav") ? g_wav : path;
+}
+
+#define WAV_OPEN(name)                                                                                              \
+  int name(const char* path, int flags, ...) {                                                                       \
+    static int (*real)(const char*, int, ...);                                                                        \
+    if (!real) real = (int (*)(const char*, int, ...))dlsym(RTLD_NEXT, #name);                                         \
+    unsigned mode = 0;                                                                                                \
+    if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) { /* as glibc's __OPEN_NEEDS_MODE */                  \
+      va_list ap;                                                                                                     \
+      va_start(ap, flags), mode = va_arg(ap, unsigned), va_end(ap);                                                   \
+    }                                                                                                                 \
+    return real(wav_path(path), flags, mode);                                                                         \
+  }
+#define WAV_FOPEN(name)                                                                                             \
+  FILE* name(const char* path, const char* how) {                                                                    \
+    static FILE* (*real)(const char*, const char*);                                                                    \
+    if (!real) real = (FILE * (*)(const char*, const char*)) dlsym(RTLD_NEXT, #name);                                  \
+    return real(wav_path(path), how);                                                                                 \
+  }
+/* CS2's libraries call glibc's old stat ABI, which newer glibc keeps only under its first version. */
+#define WAV_STAT(name, T)                                                                                           \
+  int name(int ver, const char* path, T* st) {                                                                       \
+    static int (*real)(int, const char*, T*);                                                                         \
+    if (!real) real = (int (*)(int, const char*, T*))dlvsym(RTLD_NEXT, #name, "GLIBC_2.2.5");                          \
+    return real(ver, wav_path(path), st);                                                                             \
+  }
+WAV_OPEN(open)
+WAV_OPEN(open64)
+WAV_FOPEN(fopen)
+WAV_FOPEN(fopen64)
+WAV_STAT(__xstat, struct stat)
+WAV_STAT(__xstat64, struct stat64)
+
+/* Starts and ends the game's movie with the takes that record audio, on the game thread. The movie steps the game
+   at its own framerate, 30 unless told: it gets the take's, as host_framerate is only queued this frame. */
+static void wav_sync(void) {
+  pthread_mutex_lock(&oacam_streams.lock);
+  unsigned take = oacam_streams.recording && oacam_streams.wav ? oacam_streams.take_id : 0;
+  char path[sizeof g_wav], fps[32];
+  snprintf(path, sizeof path, "%s/audio.wav", oacam_streams.take);
+  snprintf(fps, sizeof fps, "%g", oacam_streams.fps);
+  pthread_mutex_unlock(&oacam_streams.lock);
+  if (take == g_wav_take) return;
+  if (g_wav_take) dispatch(1, (const char*[]){"endmovie"});
+  if (take) memcpy(g_wav, path, sizeof g_wav), dispatch(5, (const char*[]){"startmovie", WAV_KEY, "wav", "framerate", fps});
+  g_wav_take = take;
 }
 
 static double ease(double t) { return t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t); }
@@ -430,6 +535,7 @@ static int on_setup_view(unsigned char* setup) {
     execute(engine, 0, g_exec, 1, NAN, 0);
     g_exec[0] = 0;
   }
+  wav_sync();
   int (*is_playing_demo)(void*) = (*(int (***)(void*))engine)[0x150 / 8];
   return is_playing_demo(engine);
 }

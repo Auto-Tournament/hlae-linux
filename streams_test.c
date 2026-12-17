@@ -28,8 +28,10 @@ int main(void) {
   assert(strstr(con("record screen enabled"), "Current value: 0"));
   assert(strstr(con("record screen settings"), "Current value: afxClassic"));
   assert(strstr(con("record fps"), "Current value: default"));
+  assert(strstr(con("record startMovieWav"), "Current value: 1.") && !*con("record startMovieWav 0") && !s.wav);
+  assert(!*con("record startMovieWav 1") && s.wav);
   assert(strstr(con("add normal main"), "not on Linux yet"));
-  assert(strstr(con("record startMovieWav 1"), "not on Linux yet"));
+  assert(strstr(con("record startMovieWavPath"), "not on Linux yet"));
 
   /* HLAE's own option strings, as gameflow sends them: Windows separators after the path. */
   assert(!*con("settings add ffmpeg gfPreview \"-c:v libx264 -crf 16 {QUOTE}{AFX_STREAM_PATH}\\video.mp4{QUOTE}\""));
