@@ -322,6 +322,19 @@ int main(void) {
   h("mirv_colors teamid t default");
   assert(wash(0) == 0xFF54BEEAu && strstr(h("mirv_colors teamid t"), "Current value: default"));
 
+  /* mirv_streams: starting and ending a take queues host_framerate for the game thread, after any exec. */
+  char rec[] = "/tmp/oacam_testXXXXXX", line[64];
+  assert(mkdtemp(rec));
+  snprintf(line, sizeof line, "mirv_streams record name %s", rec);
+  g_exec[0] = 0;
+  h(line), h("mirv_streams record fps 30"), h("exec spec_mode 2");
+  assert(strstr(h("mirv_streams record start"), "/take0000") && !strcmp(g_exec, "spec_mode 2;host_framerate 30"));
+  h("mirv_streams record end");
+  assert(!strcmp(g_exec, "spec_mode 2;host_framerate 30;host_framerate 0") && !oacam_streams.recording);
+  snprintf(line, sizeof line, "rm -r %s", rec);
+  assert(!system(line));
+  g_exec[0] = 0;
+
   /* detour: a prologue with a rip-relative lea, as LoadFromFile's, runs in the trampoline and goes on in place. */
   unsigned char* fn = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   memcpy(fn, (const unsigned char[]){0x55, 0x48, 0x8d, 0x05, 0x00, 0x01, 0x00, 0x00, /* push rbp; lea rax,[rip+0x100] */

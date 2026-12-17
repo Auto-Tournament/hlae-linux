@@ -12,7 +12,7 @@
 <br />
 
 > [!CAUTION]
-> Early days. Only the camera works so far: a fixed or moving view, `mirv_campath`, a free camera on keyboard and mouse and x-ray outlines. Everything else from HLAE is still to come (see [PORT.md](PORT.md)).
+> Early days. Only the camera and screen recording work so far: a fixed or moving view, `mirv_campath`, a free camera on keyboard and mouse, x-ray outlines, and the screen at a fixed frame rate through FFmpeg. Everything else from HLAE is still to come (see [PORT.md](PORT.md)).
 
 [HLAE](https://github.com/advancedfx/advancedfx) is the movie-making and broadcast toolkit for Counter-Strike, and it only runs on Windows. This repo brings its CS2 side to Linux, one piece at a time.
 
@@ -28,7 +28,8 @@ This is not an official HLAE project and isn't affiliated with advancedfx. It's 
 - X-ray outlines in your own T and CT colours
 - Run console commands in the game from outside it, or at a demo tick or game time with `mirv_cmd`
 - Read the game time on screen
-- HLAE's command names (`mirv_campath`, `mirv_cmd`, `mirv_input`, `mirv_colors`) next to the short ones, over UDP and in the game console
+- Record the game's screen, frame by frame at a fixed rate, through FFmpeg (HLAE's `mirv_streams record screen`)
+- HLAE's command names (`mirv_campath`, `mirv_cmd`, `mirv_input`, `mirv_colors`, `mirv_streams`) next to the short ones, over UDP and in the game console
 
 ## Build
 
@@ -38,12 +39,13 @@ You need Docker. `build.sh` builds in Valve's Steam Runtime (sniper) SDK, so the
 ./build.sh
 ```
 
-That gives you `liboacam.so`. The campath maths, the tick schedule, the free camera and the command handling have their own tests, which run anywhere:
+That gives you `liboacam.so`. The campath maths, the tick schedule, the free camera, the recording commands and the command handling have their own tests, which run anywhere:
 
 ```bash
 cc -std=c11 -Wall -Wextra -o campath_test campath_test.c -lm && ./campath_test
 cc -std=c11 -Wall -Wextra -o cmdsched_test cmdsched_test.c -lm && ./cmdsched_test
 cc -std=c11 -Wall -Wextra -o input_test input_test.c -lm && ./input_test
+cc -std=c11 -Wall -Wextra -o streams_test streams_test.c -lpthread && ./streams_test
 cc -std=c11 -Wall -Wextra -o oacam_test oacam_test.c -lpthread -lm -ldl && ./oacam_test
 ```
 
@@ -100,6 +102,9 @@ The commands above keep their names. HLAE's names work too, with HLAE's words, o
 | `mirv_colors trails t\|ct <colour>`, `trails width <f>` | The grenade trails x-ray shows: one team's colour, alpha included, and their width (default 1.0) |
 | `mirv_colors smokes t\|ct <colour>` | One team's smoke colour, from the next smoke on. `<colour>` is `default`, a name or `<r> <g> <b>` |
 | `mirv_colors teamid t\|ct <colour>` | One team's colour of the team ids over the players' heads, which CS2 shows in team colours with `cl_teamid_overhead_colors_show 0` (else each player's own) |
+| `mirv_streams record name <path>`, `record fps <fps>`, `record start`, `record end` | Record takes into `<path>/take0000`, `take0001` and on, with `host_framerate` at `<fps>` while recording |
+| `mirv_streams record screen enabled 0\|1`, `settings <name>`, `name <name>` | Whether the screen records, and how; see [Recording](#recording) |
+| `mirv_streams settings add ffmpeg <name> "<options>"`, `settings print` | An FFmpeg setting with HLAE's `{QUOTE}`, `{AFX_STREAM_PATH}` and `{AFX_OUTPUT_FILE}`, next to HLAE's `afxFfmpeg*` presets and `afxClassic` (TGA images, the default) |
 
 `cam`, `path`, `time`, `exec` and `glow on|off` have no HLAE counterpart in CS2. `default` gives a colour back to the game.
 
@@ -120,6 +125,34 @@ While the free camera is on, it takes HLAE's keys from the game (by their place 
 | `Esc` | `mirv_input end` |
 | `Ctrl` | Once it is up, the next key goes to the game |
 | Mouse | Look around. With `mirv_input cfg mouseMoveSupport 1`, the left button and the mouse move forward and sideways, the right button up and sideways, and the wheel zooms |
+
+### Recording
+
+The screen recording is a Vulkan layer inside `liboacam.so`. Turn it on next to `LD_PRELOAD`, with `oacam_layer.json` in the same folder as the library:
+
+```
+LD_PRELOAD=/path/to/liboacam.so VK_LAYER_PATH=/path/to VK_INSTANCE_LAYERS=VK_LAYER_oacam_capture %command% -insecure
+```
+
+While a take records, every frame the game presents goes to FFmpeg (`OACAM_FFMPEG` picks the binary, else `ffmpeg` from `PATH`), and `host_framerate` makes each frame the same step of game time, so the video is frame-exact however slowly the game renders. When the game presents an image again without drawing it, the take repeats the last frame instead. For example, 60 fps H.264 into `/tmp/rec/take0000/video.mp4`:
+
+```
+mirv_streams record name /tmp/rec
+mirv_streams record fps 60
+mirv_streams settings add ffmpeg h264 "-c:v libx264 -crf 18 -pix_fmt yuv420p {QUOTE}{AFX_STREAM_PATH}/video.mp4{QUOTE}"
+mirv_streams record screen settings h264
+mirv_streams record screen enabled 1
+mirv_cmd addAtTick 1000 mirv_streams record start
+mirv_cmd addAtTick 1640 mirv_streams record end
+```
+
+The screen is what the game shows, HUD included. For the camera view alone, run this before the take (the `cl_hud_telemetry_*` ones are saved settings):
+
+```
+cl_drawhud 0; cl_drawhud_force_deathnotices 0; cl_drawhud_force_radar 0; cl_drawhud_force_teamid_overhead 0; spec_show_xray 0; cl_trueview_show_status 0; cl_hud_telemetry_frametime_show 0; cl_hud_telemetry_ping_show 0; cl_hud_telemetry_net_misdelivery_show 0; cl_hud_telemetry_net_quality_graph_show 0; cl_hud_telemetry_serverrecvmargin_graph_show 0
+```
+
+HLAE's other streams (normal, depth, HUD on black), its samplers and WAV audio need more of the renderer and are not ported yet.
 
 ## What's next
 

@@ -3,3 +3,4 @@ campath_test
 cmdsched_test
 input_test
 oacam_test
+streams_test
