@@ -42,6 +42,7 @@ Source: https://github.com/advancedfx/advancedfx, MIT (see THIRD_PARTY.md).
    `mirv_glow`, `mirv_noflash`, `mirv_viewmodel`, `mirv_sky`, `mirv_fix`. Each one
    needs its own patterns found again in the Linux binaries.
    `mirv_colors glow` done (2026-12-14) on the x-ray colour hook (`glow`), which is HLAE's setGlowColor hook.
+   `mirv_colors trails`, `smokes` and `teamid` done (2026-12-14), all tested in game (2026-12-15): DrawStuff (inline jump and trampoline) colours the trail the game makes, where HLAE makes its own; ApplySmokeProps (vtable slot) and RenderSmokes with the render context's Lock and Unlock (slots 32, 33) for the smokes; libpanorama's CLayoutFile::LoadFromFile and CStylePropertyWashColor's Parse and Clone (slots 7, 2) for the team ids. The wash colour sits at +0x0c on Linux, not +0x10.
 6. **Entities and events:** `mirv_listentities`, the game event hooks, the schema
    system.
 7. **mirv_streams** (recording passes, depth and matte): a Vulkan rewrite.

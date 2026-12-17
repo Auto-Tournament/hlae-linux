@@ -65,9 +65,9 @@ static inline int con_three(const char* p, double* const v[3]) {
   return 1;
 }
 
-/* A colour as HLAE's mirv_colors takes one: a name or <r> <g> <b> <a> (0-255), packed a,b,g,r as CS2
-   stores colours. Returns 0 if the words are no colour; `default` is the caller's. */
-static inline int con_color(const char* p, uint32_t* abgr) {
+/* A colour as HLAE's mirv_colors takes one: a name or n (3 or 4) numbers <r> <g> <b> [<a>] (0-255, alpha 255 if
+   left out), packed a,b,g,r as CS2 stores colours. Returns 0 if the words are no colour; `default` is the caller's. */
+static inline int con_color(const char* p, int n, uint32_t* abgr) {
   static const struct { const char* name; uint32_t abgr; } named[] = {
       {"red", 0xFF0000FFu},  {"green", 0xFF00FF00u},   {"blue", 0xFFFF0000u},  {"yellow", 0xFF00FFFFu},
       {"cyan", 0xFFFFFF00u}, {"magenta", 0xFFFF00FFu}, {"white", 0xFFFFFFFFu}, {"black", 0xFF000000u}};
@@ -78,8 +78,8 @@ static inline int con_color(const char* p, uint32_t* abgr) {
       if (con_is(w[0], named[i].name)) return *abgr = named[i].abgr, 1;
     return 0;
   }
-  if (!w[3][0] || w[4][0]) return 0;
-  *abgr = 0;
-  for (int i = 0; i < 4; ++i) *abgr |= (uint32_t)(uint8_t)atoi(w[i]) << 8 * i; /* HLAE: (uint8_t)atoi */
+  if (!w[n - 1][0] || w[n][0]) return 0;
+  *abgr = n == 3 ? 0xFF000000u : 0;
+  for (int i = 0; i < n; ++i) *abgr |= (uint32_t)(uint8_t)atoi(w[i]) << 8 * i; /* HLAE: (uint8_t)atoi */
   return 1;
 }
