@@ -29,6 +29,18 @@ static inline const char* con_word(const char* p, char* w, size_t size) {
   return p;
 }
 
+/* The whole file, in a buffer the next call reuses; NULL if unreadable or over 1 MiB. */
+static inline const char* con_file(const char* path) {
+  static char buf[1 << 20];
+  FILE* f = fopen(path, "rb");
+  if (!f) return NULL;
+  size_t n = fread(buf, 1, sizeof buf - 1, f);
+  int whole = feof(f);
+  fclose(f);
+  buf[n] = 0;
+  return whole ? buf : NULL;
+}
+
 /* Console words are case-insensitive, as in HLAE. */
 static inline int con_is(const char* word, const char* name) { return !strcasecmp(word, name); }
 

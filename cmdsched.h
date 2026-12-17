@@ -100,11 +100,13 @@ static inline void cmdsched_due(cmdsched* s, double tick, double time, char* due
   due[used] = 0;
 }
 
+/* XML text, also safe inside an attribute's quotes (input.h's state names). */
 static inline void cmdsched_xml_text(FILE* f, const char* s) {
   for (; *s; ++s) {
     if (*s == '&') fputs("&amp;", f);
     else if (*s == '<') fputs("&lt;", f);
     else if (*s == '>') fputs("&gt;", f);
+    else if (*s == '"') fputs("&quot;", f);
     else fputc(*s, f);
   }
 }
@@ -162,16 +164,10 @@ static inline int cmdsched_xml_value(const char* from, const char* to, char* out
 /* HLAE's commandSystem XML. 1 if loaded, 0 if unreadable, -1 if it uses curves or formatted commands, which
  * are not ported. The schedule only changes when the whole file loads. */
 static inline int cmdsched_load(cmdsched* s, const char* path) {
-  FILE* f = fopen(path, "rb");
-  if (!f) return 0;
-  static char buf[1 << 20];
-  size_t n = fread(buf, 1, sizeof buf - 1, f);
-  int whole = feof(f);
-  fclose(f);
-  buf[n] = 0;
-  const char* list = strstr(buf, "<commandSystem");
+  const char* buf = con_file(path);
+  const char* list = buf ? strstr(buf, "<commandSystem") : NULL;
   list = list ? strstr(list, "<commands") : NULL;
-  if (!whole || !list) return 0;
+  if (!list) return 0;
   static cmdsched next;
   next.n = 0;
   for (const char* el = strstr(list, "<c"); el; el = strstr(el + 1, "<c")) {

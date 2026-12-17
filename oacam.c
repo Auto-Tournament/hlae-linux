@@ -19,8 +19,9 @@
  *   mirv_campath ...                              campath ...
  *   mirv_cmd ...                                  cmd ...
  *   mirv_input camera | end                       fly (no rates) | off
- *   mirv_input position|angles <3 values> | fov <fov>   move that camera (angles: pitch yaw roll); * keeps a value
+ *   mirv_input cfg|position|angles|fov|mem ...    HLAE's mirv_input (input.h): fly is its camera, on keyboard and mouse
  *   mirv_colors glow t|ct default|<name>|<r> <g> <b> <a>   one team's x-ray colour, as glow RRGGBB RRGGBB sets both
+ * The keyboard and mouse come from SDL3's event filter, which keeps the camera's keys from the game.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -28,6 +29,7 @@
 #include <link.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,9 +41,11 @@
 
 #include "campath.h"
 #include "cmdsched.h"
+#include "input.h"
 
-/* CViewSetup fields, as HLAE reads them (same on Linux). */
-enum { OFF_FOV = 0x498, OFF_ORIGIN = 0x4a0, OFF_ANGLES = 0x4b8 };
+/* CViewSetup fields, as HLAE reads them (same on Linux). The size is the unscaled one, still last frame's when
+   the hook runs, as HLAE's LastWidth and LastHeight are. */
+enum { OFF_WIDTH = 0x434, OFF_HEIGHT = 0x43c, OFF_FOV = 0x498, OFF_ORIGIN = 0x4a0, OFF_ANGLES = 0x4b8 };
 
 /* lea rax,[rip+engine]; mov rdi,[rax]; mov rax,[rdi]; call [rax+0x150]; test al,al; je;
    then the cl_demoviewoverride read: mov rax,[rip+cvar]; pxor xmm1,xmm1; movss xmm0,[rax+0x58] */
@@ -57,10 +61,7 @@ static void** g_engine_slot; /* where the client keeps the engine interface poin
 static int g_sock = -1;
 
 typedef struct { double v[6]; } view_t; /* x y z pitch yaw fov */
-static int g_mode;                       /* 0 off, 1 hold, 2 path, 3 fly */
-static double g_fly_rate[5];             /* forward right up (units/s), pitch yaw (deg/s) */
-static double g_fly_at;
-static double g_fly_roll;                /* the free camera's roll, which mirv_input angles sets */
+static int g_mode;                       /* 0 off, 1 hold, 2 path; fly is mirv_input's camera, g_in.on */
 static view_t g_a, g_b;
 static double g_t0, g_secs;
 static char g_exec[1024]; /* commands waiting for the game thread */
@@ -68,8 +69,10 @@ static void** g_globals_slot; /* where the client keeps its CGlobalVars pointer 
 static volatile float g_curtime = -1;
 static campath g_cp;
 static int g_cp_on;
-static campath_view g_seen;  /* the game's own view this frame (where `fly` starts) */
-static campath_view g_shown; /* what's on screen this frame, ours or the game's, for `campath add` */
+/* mirv_input. Its view on screen (last) is campath add's too. SDL's event filter may run on another thread than
+   the frame and the console, so all three take the lock, and none calls SDL or the engine while holding it. */
+static input g_in = INPUT_INIT;
+static pthread_mutex_t g_in_lock = PTHREAD_MUTEX_INITIALIZER;
 static cmdsched g_cmds = {.last_tick = -1, .last_time = -1};
 static char g_due[CMDSCHED_MAX * CMDSCHED_LEN + 1]; /* this frame's due commands */
 
@@ -77,58 +80,6 @@ static double now(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return ts.tv_sec + ts.tv_nsec / 1e9;
-}
-
-/* The free camera starts where the viewer already is; afterwards only its rates and mirv_input move it. */
-static void fly_start(void) {
-  if (g_mode == 3) return;
-  g_a.v[0] = g_shown.x, g_a.v[1] = g_shown.y, g_a.v[2] = g_shown.z;
-  g_a.v[3] = g_shown.pitch, g_a.v[4] = g_shown.yaw, g_a.v[5] = g_shown.fov;
-  g_fly_roll = g_shown.roll;
-  g_fly_at = now();
-  g_mode = 3;
-}
-
-static void view_off(void) {
-  memset(g_fly_rate, 0, sizeof g_fly_rate);
-  g_mode = 0;
-}
-
-/* HLAE's mirv_input, as far as this library goes: camera and end start and stop the free camera (end gives
-   the view back, as off does), and position, angles and fov move it. HLAE's usage calls the angles
-   <yPitch> <xRoll> <zYaw>, but it sets pitch, yaw, roll in that order. */
-static void input_console(const char* line, char* out, size_t size) {
-  char sub[16], fov[32], more[2];
-  const char* rest = con_word(line, sub, sizeof sub);
-  if (con_is(sub, "camera")) {
-    fly_start();
-  } else if (con_is(sub, "end")) {
-    view_off();
-  } else if (con_is(sub, "position")) {
-    if (!con_three(rest, (double* const[]){&g_a.v[0], &g_a.v[1], &g_a.v[2]}))
-      con_say(out, size,
-              "mirv_input position <x> <y> <z> - Set new position (only useful in camera input mode), use * where you don't want changes.\n"
-              "Current value: %f %f %f\n",
-              g_shown.x, g_shown.y, g_shown.z);
-  } else if (con_is(sub, "angles")) {
-    if (!con_three(rest, (double* const[]){&g_a.v[3], &g_a.v[4], &g_fly_roll}))
-      con_say(out, size,
-              "mirv_input angles <pitch> <yaw> <roll> - Set new angles (only useful in camera input mode), use * where you don't want changes.\n"
-              "Current value: %f %f %f\n",
-              g_shown.pitch, g_shown.yaw, g_shown.roll);
-  } else if (con_is(sub, "fov")) {
-    con_word(con_word(rest, fov, sizeof fov), more, sizeof more);
-    if (fov[0] && !more[0] && !con_is(fov, "real")) g_a.v[5] = atof(fov); /* `fov real` needs the view's aspect: not here */
-    else con_say(out, size, "mirv_input fov <fov> - Set new fov (only useful in camera input mode).\nCurrent value: %f\n", g_shown.fov);
-  } else {
-    con_say(out, size,
-            "Usage:\n"
-            "mirv_input camera - Enable camera input mode (fly over UDP sets its speeds).\n"
-            "mirv_input end - End input mode(s).\n"
-            "mirv_input position [...]\n"
-            "mirv_input angles [...]\n"
-            "mirv_input fov [...]\n");
-  }
 }
 
 /* HLAE's mirv_colors glow t|ct: one team's x-ray colour. A colour turns the x-ray colours on, as `glow RRGGBB
@@ -164,21 +115,23 @@ static const char* after(const char* buf, const char* name) {
   return !strncmp(buf, name, n) && (buf[n] == ' ' || !buf[n]) ? buf + n : NULL;
 }
 
-/* One command, from the UDP port or the console. A reply, if any, goes in `out` ("" = none). */
+/* One command, from the UDP port or the console. A reply, if any, goes in `out` ("" = none). cam, path, fly and off
+   take turns: fly is mirv_input's camera, with its rates as constant motion, and off is its end. */
 static void handle(const char* buf, char* out, size_t outlen) {
   out[0] = 0;
   double a[13];
   const char* rest;
+  pthread_mutex_lock(&g_in_lock);
   if (sscanf(buf, "cam %lf %lf %lf %lf %lf %lf", &a[0], &a[1], &a[2], &a[3], &a[4], &a[5]) == 6) {
     memcpy(g_a.v, a, sizeof g_a.v);
-    g_mode = 1;
+    g_mode = 1, input_end(&g_in);
   } else if (sscanf(buf, "path %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf", &a[0], &a[1], &a[2], &a[3], &a[4], &a[5], &a[6],
                     &a[7], &a[8], &a[9], &a[10], &a[11], &a[12]) == 13) {
     g_secs = a[0] > 0.05 ? a[0] : 0.05;
     memcpy(g_a.v, a + 1, sizeof g_a.v);
     memcpy(g_b.v, a + 7, sizeof g_b.v);
     g_t0 = now();
-    g_mode = 2;
+    g_mode = 2, input_end(&g_in);
   } else if (!strncmp(buf, "glow", 4)) {
     unsigned t, ct;
     if (!strcmp(buf, "glow off")) g_glow_on = 0;
@@ -186,19 +139,21 @@ static void handle(const char* buf, char* out, size_t outlen) {
     else if (sscanf(buf, "glow %6x %6x", &t, &ct) == 2) /* RRGGBB for T, then CT */
       g_glow_t = ((t & 0xFF) << 16) | (t & 0xFF00) | (t >> 16), g_glow_ct = ((ct & 0xFF) << 16) | (ct & 0xFF00) | (ct >> 16), g_glow_on = 1;
   } else if (!strncmp(buf, "fly", 3)) {
-    fly_start();
-    double r[5];
-    if (sscanf(buf, "fly %lf %lf %lf %lf %lf", &r[0], &r[1], &r[2], &r[3], &r[4]) == 5) memcpy(g_fly_rate, r, sizeof r);
+    g_mode = 0, g_in.on = 1;
+    if (sscanf(buf, "fly %lf %lf %lf %lf %lf", &a[0], &a[1], &a[2], &a[3], &a[4]) == 5) input_fly(&g_in, a);
   } else if (!strncmp(buf, "off", 3)) {
-    view_off();
+    g_mode = 0, input_end(&g_in);
   } else if (!strncmp(buf, "time", 4)) {
     snprintf(out, outlen, "time %.4f", (double)g_curtime);
   } else if ((rest = after(buf, "campath")) || (rest = after(buf, "mirv_campath"))) {
-    campath_console(&g_cp, &g_cp_on, g_curtime, &g_shown, rest, out, outlen);
+    campath_console(&g_cp, &g_cp_on, g_curtime, &g_in.last, rest, out, outlen);
   } else if ((rest = after(buf, "cmd")) || (rest = after(buf, "mirv_cmd"))) {
     cmdsched_console(&g_cmds, rest, out, outlen);
   } else if ((rest = after(buf, "mirv_input"))) {
-    input_console(rest, out, outlen);
+    char w[8];
+    con_word(rest, w, sizeof w);
+    input_console(&g_in, rest, out, outlen);
+    if (g_in.on || con_is(w, "end")) g_mode = 0; /* camera, as fly; end, as off */
   } else if ((rest = after(buf, "mirv_colors"))) {
     colors_console(rest, out, outlen);
   } else if (!strncmp(buf, "exec ", 5)) {
@@ -208,6 +163,7 @@ static void handle(const char* buf, char* out, size_t outlen) {
       memcpy(g_exec + have, buf + 5, add + 1);
     }
   }
+  pthread_mutex_unlock(&g_in_lock);
 }
 
 /* Room for `mirv_cmd print` with every command at full length. */
@@ -303,6 +259,93 @@ static double lerp_angle(double a, double b, double e) {
   return a + d * e;
 }
 
+/* SDL3's events, as SDL_events.h (3.2) lays them out; SDL keeps layouts and numbers across 3.x, and CS2 ships 3.5.
+   Only what mirv_input reads. */
+enum {
+  EV_FOCUS_GAINED = 0x20e, EV_FOCUS_LOST, EV_KEY_DOWN = 0x300, EV_KEY_UP, EV_TEXT_EDITING, EV_TEXT_INPUT,
+  EV_MOUSE_MOTION = 0x400, EV_BUTTON_DOWN, EV_BUTTON_UP, EV_WHEEL
+};
+typedef union {
+  uint32_t type;
+  struct { uint32_t type, reserved; uint64_t timestamp; uint32_t window, which; int32_t scancode; uint32_t key; uint16_t mod, raw; bool down, repeat; } key;
+  struct { uint32_t type, reserved; uint64_t timestamp; uint32_t window, which, state; float x, y, xrel, yrel; } motion;
+  struct { uint32_t type, reserved; uint64_t timestamp; uint32_t window, which; uint8_t button; bool down; uint8_t clicks, padding; float x, y; } button;
+  struct { uint32_t type, reserved; uint64_t timestamp; uint32_t window, which; float x, y; } wheel;
+  uint8_t padding[128];
+} sdl_event;
+typedef bool (*sdl_filter)(void*, sdl_event*);
+static sdl_filter g_sdl_next; /* the filter that was there before ours */
+static void* g_sdl_next_data;
+static void* (*g_sdl_focus)(void);               /* SDL_GetKeyboardFocus */
+static bool (*g_sdl_relative)(void*);            /* SDL_GetWindowRelativeMouseMode */
+static bool (*g_sdl_set_relative)(void*, bool);  /* SDL_SetWindowRelativeMouseMode */
+static bool (*g_sdl_text)(void*);                /* SDL_TextInputActive: mirv_input waits while the console has the keys */
+static double g_frame_at;                        /* when view_frame last ran */
+
+/* HLAE's window procedure hook as an SDL event filter: mirv_input sees each event before the game and keeps the
+   ones HLAE keeps from it. It runs on whichever thread pumps SDL's events. */
+static bool on_sdl_event(void* data, sdl_event* e) {
+  (void)data;
+  int eat = 0;
+  pthread_mutex_lock(&g_in_lock);
+  if (now() - g_frame_at > 0.25) g_in.suspend = 1; /* no frames, as out of the map: the game has its input */
+  switch (e->type) {
+  case EV_FOCUS_GAINED:
+  case EV_FOCUS_LOST: input_focus(&g_in, e->type == EV_FOCUS_GAINED); break;
+  case EV_KEY_DOWN:
+  case EV_KEY_UP: eat = input_key(&g_in, e->key.scancode, e->key.key, e->type == EV_KEY_DOWN); break;
+  case EV_TEXT_INPUT: eat = input_text(&g_in); break;
+  case EV_MOUSE_MOTION: eat = input_motion(&g_in, e->motion.xrel, e->motion.yrel); break;
+  case EV_BUTTON_DOWN:
+  case EV_BUTTON_UP: eat = input_button(&g_in, e->button.button, e->type == EV_BUTTON_DOWN); break;
+  case EV_WHEEL: eat = input_wheel(&g_in, e->wheel.y); break;
+  }
+  pthread_mutex_unlock(&g_in_lock);
+  return !eat && (!g_sdl_next || g_sdl_next(g_sdl_next_data, e));
+}
+
+/* HLAE hides the cursor and keeps it in the window while the camera has the mouse. SDL's relative mode does both:
+   we switch it on if the game had it off, and off again when the camera lets go. */
+static void sdl_mouse(int active) {
+  static void* win;
+  if (!g_sdl_set_relative) return;
+  if (active && !win) {
+    void* w = g_sdl_focus();
+    if (w && !g_sdl_relative(w)) g_sdl_set_relative(w, true), win = w;
+  } else if (!active && win) {
+    g_sdl_set_relative(win, false), win = NULL;
+  }
+}
+
+/* The frame's view: campath, cam or path, then mirv_input, in HLAE's order. dt is the time since the last frame.
+   Returns whether the camera has the keyboard and mouse. */
+static int view_frame(unsigned char* setup, double dt, int console) {
+  float* o = (float*)(setup + OFF_ORIGIN);
+  float* r = (float*)(setup + OFF_ANGLES);
+  float* fov = (float*)(setup + OFF_FOV);
+  campath_view v = {o[0], o[1], o[2], r[0], r[1], r[2], *fov};
+  pthread_mutex_lock(&g_in_lock);
+  g_in.game = v, g_in.suspend = console, g_frame_at = now();
+  g_in.width = *(const int*)(setup + OFF_WIDTH), g_in.height = *(const int*)(setup + OFF_HEIGHT);
+  int over = !g_mode && g_cp_on && campath_eval(&g_cp, g_curtime, &v);
+  if (g_mode) {
+    view_t a = g_a;
+    if (g_mode == 2) {
+      double e = ease((now() - g_t0) / g_secs);
+      for (int i = 0; i < 6; ++i) a.v[i] = i == 4 ? lerp_angle(g_a.v[i], g_b.v[i], e) : g_a.v[i] + (g_b.v[i] - g_a.v[i]) * e;
+    }
+    v = (campath_view){a.v[0], a.v[1], a.v[2], a.v[3], a.v[4], 0, a.v[5]};
+    over = 1;
+  }
+  over |= input_override(&g_in, dt, &v);
+  if (over) o[0] = v.x, o[1] = v.y, o[2] = v.z, r[0] = v.pitch, r[1] = v.yaw, r[2] = v.roll, *fov = v.fov;
+  g_in.last = (campath_view){o[0], o[1], o[2], r[0], r[1], r[2], *fov};
+  input_frame_end(&g_in);
+  int active = input_active(&g_in);
+  pthread_mutex_unlock(&g_in_lock);
+  return active;
+}
+
 /* Called from SetUpView in place of engine->IsPlayingDemo(), with the CViewSetup. */
 static int on_setup_view(unsigned char* setup) {
   float interp = 0; /* how far the frame is between ticks */
@@ -311,53 +354,17 @@ static int on_setup_view(unsigned char* setup) {
     g_curtime = *(float*)((unsigned char*)*g_globals_slot + 48);
     interp = *(float*)((unsigned char*)*g_globals_slot + 56); /* interpolation amount, as HLAE's MirvTime */
   }
-  {
-    const float* o = (const float*)(setup + OFF_ORIGIN);
-    const float* r = (const float*)(setup + OFF_ANGLES);
-    g_seen = (campath_view){o[0], o[1], o[2], r[0], r[1], r[2], *(const float*)(setup + OFF_FOV)};
-  }
   static int registered;
   if (!registered) registered = 1, register_commands();
   if (g_sock >= 0) poll_commands();
-  campath_view cv;
-  if (!g_mode && g_cp_on && campath_eval(&g_cp, g_curtime, &cv)) {
-    float* o = (float*)(setup + OFF_ORIGIN);
-    float* r = (float*)(setup + OFF_ANGLES);
-    o[0] = cv.x, o[1] = cv.y, o[2] = cv.z;
-    r[0] = cv.pitch, r[1] = cv.yaw, r[2] = cv.roll;
-    *(float*)(setup + OFF_FOV) = cv.fov;
-  }
-  if (g_mode) {
-    view_t v = g_a;
-    if (g_mode == 3) {
-      /* Source axes: forward (cos p cos y, cos p sin y, -sin p), right (sin y, -cos y, 0), up z. */
-      double t = now(), dt = t - g_fly_at;
-      g_fly_at = t;
-      if (dt > 0.1) dt = 0.1; /* a stall must not throw the camera across the map */
-      double p = g_a.v[3] * 3.14159265358979 / 180, y = g_a.v[4] * 3.14159265358979 / 180;
-      double f = g_fly_rate[0] * dt, rt = g_fly_rate[1] * dt, u = g_fly_rate[2] * dt;
-      g_a.v[0] += f * cos(p) * cos(y) + rt * sin(y);
-      g_a.v[1] += f * cos(p) * sin(y) - rt * cos(y);
-      g_a.v[2] += -f * sin(p) + u;
-      g_a.v[3] = fmax(-89, fmin(89, g_a.v[3] + g_fly_rate[3] * dt));
-      g_a.v[4] = fmod(g_a.v[4] + g_fly_rate[4] * dt, 360.0);
-      v = g_a;
-    }
-    if (g_mode == 2) {
-      double e = ease((now() - g_t0) / g_secs);
-      for (int i = 0; i < 6; ++i) v.v[i] = i == 4 ? lerp_angle(g_a.v[i], g_b.v[i], e) : g_a.v[i] + (g_b.v[i] - g_a.v[i]) * e;
-    }
-    float* o = (float*)(setup + OFF_ORIGIN);
-    float* r = (float*)(setup + OFF_ANGLES);
-    o[0] = v.v[0], o[1] = v.v[1], o[2] = v.v[2];
-    r[0] = v.v[3], r[1] = v.v[4], r[2] = g_mode == 3 ? g_fly_roll : 0;
-    *(float*)(setup + OFF_FOV) = v.v[5];
-  }
-  {
-    const float* o = (const float*)(setup + OFF_ORIGIN);
-    const float* r = (const float*)(setup + OFF_ANGLES);
-    g_shown = (campath_view){o[0], o[1], o[2], r[0], r[1], r[2], *(const float*)(setup + OFF_FOV)};
-  }
+  static double at;
+  double t = now(), dt = at ? fmin(t - at, 0.1) : 0; /* a stall must not throw the camera across the map */
+  at = t;
+  /* HLAE asks IGameUIService::Con_IsVisible (slot 25), which is always false in Linux CS2; the console's text input
+     is on in SDL exactly while it is open. */
+  void* window = g_sdl_text && g_sdl_focus ? g_sdl_focus() : NULL;
+  int console = window && g_sdl_text(window);
+  sdl_mouse(view_frame(setup, dt, console));
   void* engine = *g_engine_slot;
   /* ISource2EngineToClient::ExecuteClientCmd, slot 51 (HLAE's cdll_int.h); IsPlayingDemo is 42. */
   void (*execute)(void*, int, const char*, int, double, uint64_t) = (*(void (***)(void*, int, const char*, int, double, uint64_t))engine)[51];
@@ -482,12 +489,30 @@ static void find_globals(void) {
   if (!g_globals_slot) fprintf(stderr, "oacam: SetGlobals not recognised, no game time\n");
 }
 
+/* SDL3, which CS2 loads from its bin folder before the client: input, and the console's state. */
+static void hook_input(void) {
+  void* sdl = dlopen("libSDL3.so.0", RTLD_NOW | RTLD_NOLOAD);
+  bool (*get)(sdl_filter*, void**) = sdl ? (bool (*)(sdl_filter*, void**))dlsym(sdl, "SDL_GetEventFilter") : NULL;
+  void (*set)(sdl_filter, void*) = sdl ? (void (*)(sdl_filter, void*))dlsym(sdl, "SDL_SetEventFilter") : NULL;
+  if (!get || !set) {
+    fprintf(stderr, "oacam: no SDL3, so mirv_input has no keyboard and mouse\n");
+    return;
+  }
+  g_sdl_focus = (void* (*)(void))dlsym(sdl, "SDL_GetKeyboardFocus");
+  g_sdl_text = (bool (*)(void*))dlsym(sdl, "SDL_TextInputActive");
+  g_sdl_relative = (bool (*)(void*))dlsym(sdl, "SDL_GetWindowRelativeMouseMode");
+  if (g_sdl_focus && g_sdl_relative) g_sdl_set_relative = (bool (*)(void*, bool))dlsym(sdl, "SDL_SetWindowRelativeMouseMode");
+  if (!get(&g_sdl_next, &g_sdl_next_data)) g_sdl_next = NULL;
+  set(on_sdl_event, NULL);
+  fprintf(stderr, "oacam: mirv_input on SDL's event filter%s%s\n", g_sdl_next ? ", before the game's" : "", g_sdl_text ? "" : ", no console state");
+}
+
 static void* waiter(void* arg) {
   (void)arg;
   for (int i = 0; i < 600; ++i) { /* libclient.so is dlopen'ed late; wait up to 2 minutes */
     int r = patch();
     if (r) {
-      if (r > 0) find_globals(), patch_glow();
+      if (r > 0) find_globals(), patch_glow(), hook_input();
       return NULL;
     }
     usleep(200000);
