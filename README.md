@@ -1,7 +1,7 @@
 <div align="center">
   <img src=".github/icon.svg" alt="HLAE for Linux" width="96" />
   <h1>HLAE for Linux</h1>
-  <p><strong>HLAE's CS2 camera tools, ported to Linux CS2</strong></p>
+  <p><strong>HLAE's CS2 camera and recording tools, ported to Linux CS2</strong></p>
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
     <a href="https://github.com/advancedfx/advancedfx"><img src="https://img.shields.io/badge/based%20on-HLAE-orange" alt="Based on HLAE" /></a>
@@ -12,7 +12,7 @@
 <br />
 
 > [!CAUTION]
-> Early days. Only the camera and screen recording work so far: a fixed or moving view, `mirv_campath`, a free camera on keyboard and mouse, x-ray outlines, and the screen at a fixed frame rate through FFmpeg. Everything else from HLAE is still to come (see [PORT.md](PORT.md)).
+> Early days. The camera, `mirv_cmd`, `mirv_colors` and recording work: the screen through FFmpeg and the game's audio. The rest of HLAE is still to come (see [PORT.md](PORT.md)).
 
 [HLAE](https://github.com/advancedfx/advancedfx) is the movie-making and broadcast toolkit for Counter-Strike, and it only runs on Windows. This repo brings its CS2 side to Linux, one piece at a time.
 
@@ -25,7 +25,7 @@ This is not an official HLAE project and isn't affiliated with advancedfx. It's 
 - Take over the spectator's view: hold a fixed camera, or ease from one view to another
 - `mirv_campath` as in HLAE: keyframes on the game clock, smooth position, rotation and FOV, and HLAE's campath XML for save and load
 - HLAE's free camera (`mirv_input`) on keyboard and mouse, starting from whatever is on screen
-- X-ray outlines in your own T and CT colours
+- Your own T and CT colours for x-ray outlines, grenade trails, smokes and the team ids over players' heads (`mirv_colors`)
 - Run console commands in the game from outside it, or at a demo tick or game time with `mirv_cmd`
 - Read the game time on screen
 - Record the game's screen, frame by frame at a fixed rate, through FFmpeg (HLAE's `mirv_streams record screen`), and the game's audio with it (`record startMovieWav`)
@@ -159,7 +159,7 @@ HLAE's other streams (normal, depth, HUD on black) and its samplers need more of
 
 ## What's next
 
-[PORT.md](PORT.md) lists the rest of HLAE's CS2 side in the order we plan to port it. Anything HLAE draws or records through Direct3D 11 needs a Vulkan rewrite on Linux, so recording passes and the in-game campath drawing come last.
+[PORT.md](PORT.md) lists the rest of HLAE's CS2 side in the order we plan to port it. Anything HLAE draws or records through Direct3D 11 needs a Vulkan rewrite on Linux, so HLAE's other recording streams and the in-game campath drawing come last.
 
 ## Licence
 
