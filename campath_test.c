@@ -4,6 +4,16 @@
 
 static int near(double a, double b, double eps) { return fabs(a - b) <= eps; }
 
+/* One mirv_campath line at game time `now` with this view on screen; returns the reply. */
+static campath con_path;
+static int con_on;
+static const char* con(double now, const char* line) {
+  static char out[2048];
+  const campath_view shown = {1, 2, 3, 0, 90, 0, 80};
+  campath_console(&con_path, &con_on, now, &shown, line, out, sizeof out);
+  return out;
+}
+
 int main(void) {
   /* Angles survive the quaternion round trip, roll included. */
   double q[4], p, y, r;
@@ -50,6 +60,31 @@ int main(void) {
   assert(campath_load(&back, path) && back.n == 3);
   for (int i = 0; i < 3; ++i) assert(near(back.k[i].x, c.k[i].x, 1e-5) && near(back.k[i].q[0], c.k[i].q[0], 1e-8));
   remove(path);
+
+  /* The console speaks HLAE's mirv_campath words, as gameflow schedules them through mirv_cmd. */
+  assert(!strncmp(con(0, "enabled 1"), "Warning: Campath enabled but can not be evaluated yet.", 54) && con_on);
+  assert(!strcmp(con(0, "ENABLE 0"), "ok") && !con_on); /* HLAE takes enable too, in any case */
+  assert(!strcmp(con(50, "add"), "ok") && con_path.n == 1 && con_path.k[0].t == 50 && con_path.k[0].x == 1);
+  assert(!strcmp(con(0, "add 60 0 0 0 0 0 0 90"), "ok") && con_path.n == 2 && con_path.k[1].t == 60);
+  assert(!strcmp(con(0, "enabled 1"), "ok") && con_on);
+  assert(!strcmp(con(100, "edit start"), "ok") && con_path.k[0].t == 100 && con_path.k[1].t == 110);
+  assert(!strcmp(con(0, "edit start abs 20"), "ok") && con_path.k[0].t == 20 && con_path.k[1].t == 30);
+  assert(!strcmp(con(0, "edit start delta+1.5"), "ok") && con_path.k[0].t == 21.5);
+  assert(!strcmp(con(0, "edit  start  delta-0.5"), "ok") && con_path.k[0].t == 21);
+  assert(!strcmp(con(7, "start"), "ok") && con_path.k[0].t == 7); /* liboacam's older word */
+  assert(!strncmp(con(0, "edit start delta1"), "mirv_campath add", 16) && con_path.k[0].t == 7);
+  assert(!strcmp(con(0, "print"), "campath 2 keys, 7.000-17.000, on"));
+  const char* spaced = "/tmp/campath console test.xml";
+  char line[128];
+  snprintf(line, sizeof line, "save \"%s\"", spaced);
+  assert(!strcmp(con(0, line), "Saving campath: OK."));
+  assert(!strcmp(con(0, "clear"), "ok") && con_path.n == 0);
+  assert(!strcmp(con(0, "edit start"), "ok")); /* nothing to move */
+  snprintf(line, sizeof line, "load \"%s\"", spaced);
+  assert(!strcmp(con(0, line), "Loading campath: OK.") && con_path.n == 2 && near(con_path.k[1].t, 17, 1e-6));
+  assert(!strcmp(con(0, "load /nonexistent/campath.xml"), "Loading campath: ERROR.") && con_path.n == 2);
+  assert(!strncmp(con(0, ""), "mirv_campath add", 16) && !strncmp(con(0, "draw"), "mirv_campath add", 16));
+  remove(spaced);
   puts("campath ok");
   return 0;
 }

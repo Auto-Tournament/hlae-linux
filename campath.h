@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "console.h"
 
 #define CAMPATH_MAX 512
 
@@ -226,4 +227,71 @@ static inline int campath_save(const campath* p, const char* path) {
   }
   fprintf(f, "\t</points>\n</campath>\n");
   return fclose(f) == 0;
+}
+
+/* One mirv_campath line, after the command's name, in HLAE's words; the reply, if any, goes in `out`. `now` is the
+ * game time and `shown` the view on screen, for add. Not ported: draw, remove, select, offset, hold, and the edits
+ * other than start. */
+static inline void campath_console(campath* p, int* on, double now, const campath_view* shown, const char* line, char* out,
+                                   size_t size) {
+  char sub[16], w[512] = "";
+  out[0] = 0;
+  const char* rest = con_word(line, sub, sizeof sub);
+  if (con_is(sub, "add")) {
+    campath_view v = *shown;
+    double t = now;
+    /* liboacam also takes the key as numbers: t x y z pitch yaw roll fov. */
+    if (!*con_rest(rest) || sscanf(rest, "%lf %lf %lf %lf %lf %lf %lf %lf", &t, &v.x, &v.y, &v.z, &v.pitch, &v.yaw, &v.roll, &v.fov) == 8) {
+      con_say(out, size, campath_add(p, t, &v) ? "ok" : "err full");
+      return;
+    }
+  } else if (con_is(sub, "enabled") || con_is(sub, "enable")) {
+    con_word(rest, w, sizeof w);
+    if (w[0]) {
+      *on = atoi(w) != 0;
+      con_say(out, size, *on && p->n < 2 ? "Warning: Campath enabled but can not be evaluated yet.\nDid you add enough points?" : "ok");
+      return;
+    }
+  } else if (con_is(sub, "clear") && !*con_rest(rest)) {
+    p->n = 0;
+    con_say(out, size, "ok");
+    return;
+  } else if (con_is(sub, "print") && !*con_rest(rest)) {
+    con_say(out, size, "campath %d keys, %.3f-%.3f, %s", p->n, p->n ? p->k[0].t : 0, p->n ? p->k[p->n - 1].t : 0, *on ? "on" : "off");
+    return;
+  } else if (con_is(sub, "load") || con_is(sub, "save")) {
+    rest = con_word(rest, w, sizeof w);
+    if (w[0] && !*con_rest(rest)) {
+      int save = con_is(sub, "save");
+      int ok = save ? campath_save(p, w) : campath_load(p, w);
+      con_say(out, size, "%s campath: %s.", save ? "Saving" : "Loading", ok ? "OK" : "ERROR");
+      return;
+    }
+  } else if (con_is(sub, "edit") || con_is(sub, "start")) { /* start: liboacam's older word for edit start */
+    if (con_is(sub, "edit")) rest = con_word(rest, w, sizeof w);
+    if (con_is(sub, "start") || con_is(w, "start")) {
+      char at[64], value[64];
+      con_word(con_word(rest, at, sizeof at), value, sizeof value);
+      /* The path moves so its first key is at the game time now, at the given time, or by the given seconds. */
+      double by = NAN;
+      if (!at[0]) by = now - p->k[0].t;
+      else if (con_is(at, "abs") && value[0]) by = strtod(value, NULL) - p->k[0].t;
+      else if (!strncasecmp(at, "delta", 5) && (at[5] == '+' || at[5] == '-') && !value[0]) by = strtod(at + 5, NULL);
+      if (!isnan(by)) {
+        campath_shift(p, by); /* nothing to move on an empty path */
+        con_say(out, size, "ok");
+        return;
+      }
+    }
+  }
+  con_say(out, size,
+          "mirv_campath add [t x y z pitch yaw roll fov] - Adds a key: the view on screen at the game time, or the given one.\n"
+          "mirv_campath enabled 0|1 - Set whether the camera path is active or not (it needs 2 keys).\n"
+          "mirv_campath clear - Removes all keys.\n"
+          "mirv_campath print - Prints the keys' times and whether it is on.\n"
+          "mirv_campath load <fileName> - Loads the campath from the file (XML format).\n"
+          "mirv_campath save <fileName> - Saves the campath to the file (XML format).\n"
+          "mirv_campath edit start - Sets the current game time as the path's start.\n"
+          "mirv_campath edit start abs <dValue> - Sets the given time as the path's start.\n"
+          "mirv_campath edit start delta(+|-)<dValue> - Moves the path by the given seconds.");
 }

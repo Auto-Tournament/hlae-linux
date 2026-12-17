@@ -13,12 +13,11 @@
 #pragma once
 #include <ctype.h>
 #include <math.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include "campath.h" /* campath_attr */
+#include "console.h"
 
 #define CMDSCHED_MAX 256
 #define CMDSCHED_LEN 256
@@ -207,34 +206,13 @@ static inline int cmdsched_load(cmdsched* s, const char* path) {
   return 1;
 }
 
-/* Console words are case-insensitive, as in HLAE. */
-static inline int cmdsched_is(const char* word, const char* name) { return !strcasecmp(word, name); }
-
-static inline const char* cmdsched_rest(const char* p) {
-  while (*p == ' ' || *p == '\t') ++p;
-  return p;
-}
-
-/* The next word of a console line into `w` ("quoted" or bare); returns what follows. */
-static inline const char* cmdsched_word(const char* p, char* w, size_t size) {
-  size_t k = 0;
-  p = cmdsched_rest(p);
-  int quoted = *p == '"';
-  if (quoted) ++p;
-  for (; *p && (quoted ? *p != '"' : *p != ' ' && *p != '\t'); ++p)
-    if (k + 1 < size) w[k++] = *p;
-  if (quoted && *p) ++p;
-  w[k] = 0;
-  return p;
-}
-
 /* The rest of a console line as HLAE stores a command: its words, unquoted, joined by single spaces. 0 if too long. */
 static inline int cmdsched_join(const char* p, char* out, size_t size) {
   char w[CMDSCHED_LEN + 1]; /* one over, so a cut word cannot fit */
   size_t k = 0;
   out[0] = 0;
-  while (*(p = cmdsched_rest(p))) {
-    p = cmdsched_word(p, w, sizeof w);
+  while (*(p = con_rest(p))) {
+    p = con_word(p, w, sizeof w);
     size_t n = strlen(w);
     if (k + (k > 0) + n >= size) return 0;
     if (k) out[k++] = ' ';
@@ -250,47 +228,38 @@ static inline long cmdsched_index(const cmdsched* s, const char* w) {
   return w[0] && !*stop && i >= 0 && i < s->n ? i : -1;
 }
 
-__attribute__((format(printf, 3, 4))) static inline void cmdsched_say(char* out, size_t size, const char* fmt, ...) {
-  size_t used = strlen(out);
-  if (used + 1 >= size) return;
-  va_list ap;
-  va_start(ap, fmt);
-  vsnprintf(out + used, size - used, fmt, ap);
-  va_end(ap);
-}
-
 static inline void cmdsched_print(const cmdsched* s, char* out, size_t size) {
   for (int time = 0; time < 2; ++time) {
-    cmdsched_say(out, size, "index: %s -> command\n", time ? "time" : "tick");
+    con_say(out, size, "index: %s -> command\n", time ? "time" : "tick");
     for (int i = 0; i < s->n; ++i) {
       const cmdsched_entry* e = &s->e[i];
       if (e->time != time) continue;
-      if (e->low == e->high) cmdsched_say(out, size, "%d: %f (eps=%d) -> %s\n", i, e->low, e->eps, e->cmd);
-      else cmdsched_say(out, size, "%d: %f - %f (eps=%d) -> %s\n", i, e->low, e->high, e->eps, e->cmd);
+      if (e->low == e->high) con_say(out, size, "%d: %f (eps=%d) -> %s\n", i, e->low, e->eps, e->cmd);
+      else con_say(out, size, "%d: %f - %f (eps=%d) -> %s\n", i, e->low, e->high, e->eps, e->cmd);
     }
-    cmdsched_say(out, size, "----\n");
+    con_say(out, size, "----\n");
   }
-  cmdsched_say(out, size, s->off ? "COMMAND SYSTEM IS NOT ENABLED (mirv_cmd enabled is 0)." : "Command system is enabled (mirv_cmd enabled is 1).");
+  con_say(out, size, s->off ? "COMMAND SYSTEM IS NOT ENABLED (mirv_cmd enabled is 0)." : "Command system is enabled (mirv_cmd enabled is 1).");
 }
 
 /* mirv_cmd edit cmd <index> start|end [noAuto] <value> | epsilon 0|1 | cmd <command>. */
 static inline void cmdsched_edit_cmd(cmdsched* s, const char* p, char* out, size_t size) {
   char w[CMDSCHED_LEN], what[16];
-  p = cmdsched_word(p, w, sizeof w);
+  p = con_word(p, w, sizeof w);
   long i = cmdsched_index(s, w);
-  p = cmdsched_word(p, what, sizeof what);
+  p = con_word(p, what, sizeof what);
   if (i < 0) {
-    cmdsched_say(out, size, "AFXERROR: Invalid command index.");
+    con_say(out, size, "AFXERROR: Invalid command index.");
     return;
   }
   cmdsched_entry* e = &s->e[i];
-  int start = cmdsched_is(what, "start"), end = cmdsched_is(what, "end");
+  int start = con_is(what, "start"), end = con_is(what, "end");
   if (start || end) {
-    p = cmdsched_word(p, w, sizeof w);
-    int keep = cmdsched_is(w, "noAuto");
-    if (keep) p = cmdsched_word(p, w, sizeof w);
+    p = con_word(p, w, sizeof w);
+    int keep = con_is(w, "noAuto");
+    if (keep) p = con_word(p, w, sizeof w);
     if (!w[0]) {
-      cmdsched_say(out, size, "mirv_cmd edit cmd %ld %s [noAuto] <fValue> - Set the %s; with noAuto the other end stays.\nCurrent value: %f",
+      con_say(out, size, "mirv_cmd edit cmd %ld %s [noAuto] <fValue> - Set the %s; with noAuto the other end stays.\nCurrent value: %f",
                    i, what, start ? "start" : "end", start ? e->low : e->high);
       return;
     }
@@ -304,24 +273,24 @@ static inline void cmdsched_edit_cmd(cmdsched* s, const char* p, char* out, size
       if (!keep) x.low = v - length;
     }
     cmdsched_insert(s, &x); /* the index can change, as in HLAE */
-    cmdsched_say(out, size, "ok");
-  } else if (cmdsched_is(what, "epsilon")) {
-    cmdsched_word(p, w, sizeof w);
+    con_say(out, size, "ok");
+  } else if (con_is(what, "epsilon")) {
+    con_word(p, w, sizeof w);
     if (w[0]) {
       cmdsched_entry x = cmdsched_take(s, (int)i);
       x.eps = atoi(w) != 0;
       cmdsched_insert(s, &x); /* last among equal start and end, as HLAE re-inserts it */
-      cmdsched_say(out, size, "ok");
-    } else cmdsched_say(out, size, "mirv_cmd edit cmd %ld epsilon 0|1 - Closed (1) or open (0) interval end.\nCurrent value: %d", i, e->eps);
-  } else if (cmdsched_is(what, "cmd")) {
+      con_say(out, size, "ok");
+    } else con_say(out, size, "mirv_cmd edit cmd %ld epsilon 0|1 - Closed (1) or open (0) interval end.\nCurrent value: %d", i, e->eps);
+  } else if (con_is(what, "cmd")) {
     char cmd[CMDSCHED_LEN];
-    if (!*cmdsched_rest(p)) cmdsched_say(out, size, "mirv_cmd edit cmd %ld cmd <command> - Set the command.\nCurrent value: %s", i, e->cmd);
-    else if (!cmdsched_join(p, cmd, sizeof cmd)) cmdsched_say(out, size, "err too long");
-    else memcpy(e->cmd, cmd, sizeof cmd), cmdsched_say(out, size, "ok");
-  } else if (cmdsched_is(what, "formated") || cmdsched_is(what, "curves")) {
-    cmdsched_say(out, size, "AFXERROR: curves and formatted commands are not ported.");
+    if (!*con_rest(p)) con_say(out, size, "mirv_cmd edit cmd %ld cmd <command> - Set the command.\nCurrent value: %s", i, e->cmd);
+    else if (!cmdsched_join(p, cmd, sizeof cmd)) con_say(out, size, "err too long");
+    else memcpy(e->cmd, cmd, sizeof cmd), con_say(out, size, "ok");
+  } else if (con_is(what, "formated") || con_is(what, "curves")) {
+    con_say(out, size, "AFXERROR: curves and formatted commands are not ported.");
   } else {
-    cmdsched_say(out, size,
+    con_say(out, size,
                  "mirv_cmd edit cmd <index> start [...] - Edit start tick / time.\n"
                  "mirv_cmd edit cmd <index> end [...] - Edit end tick / time.\n"
                  "mirv_cmd edit cmd <index> epsilon [...] - Edit if to use open or closed interval end.\n"
@@ -334,52 +303,52 @@ static inline void cmdsched_edit_cmd(cmdsched* s, const char* p, char* out, size
 static inline void cmdsched_console(cmdsched* s, const char* line, char* out, size_t size) {
   char sub[16], w[512] = "";
   out[0] = 0;
-  const char* p = cmdsched_word(line, sub, sizeof sub);
-  int given = cmdsched_is(sub, "addAtTick") || cmdsched_is(sub, "addAtTime");
-  int time = cmdsched_is(sub, "addAtTime") || cmdsched_is(sub, "add");
-  if (given || time || cmdsched_is(sub, "addTick")) {
+  const char* p = con_word(line, sub, sizeof sub);
+  int given = con_is(sub, "addAtTick") || con_is(sub, "addAtTime");
+  int time = con_is(sub, "addAtTime") || con_is(sub, "add");
+  if (given || time || con_is(sub, "addTick")) {
     double at = time ? s->last_time : s->last_tick;
-    if (given) p = cmdsched_word(p, w, sizeof w), at = strtod(w, NULL);
+    if (given) p = con_word(p, w, sizeof w), at = strtod(w, NULL);
     if (!given || w[0]) {
       char cmd[CMDSCHED_LEN];
-      cmdsched_say(out, size, cmdsched_join(p, cmd, sizeof cmd) && cmdsched_add(s, time, at, at, 1, cmd) ? "ok" : "err too long or full");
+      con_say(out, size, cmdsched_join(p, cmd, sizeof cmd) && cmdsched_add(s, time, at, at, 1, cmd) ? "ok" : "err too long or full");
       return;
     }
-  } else if (cmdsched_is(sub, "enabled")) {
-    cmdsched_word(p, w, sizeof w);
-    if (w[0]) s->off = strtod(w, NULL) == 0, cmdsched_say(out, size, "ok");
-    else cmdsched_say(out, size, "mirv_cmd enabled 0|1 - Disable / enable command system.\nCurrent value: %d", !s->off);
+  } else if (con_is(sub, "enabled")) {
+    con_word(p, w, sizeof w);
+    if (w[0]) s->off = strtod(w, NULL) == 0, con_say(out, size, "ok");
+    else con_say(out, size, "mirv_cmd enabled 0|1 - Disable / enable command system.\nCurrent value: %d", !s->off);
     return;
-  } else if (cmdsched_is(sub, "clear") && !*cmdsched_rest(p)) {
+  } else if (con_is(sub, "clear") && !*con_rest(p)) {
     s->n = 0;
-    cmdsched_say(out, size, "ok");
+    con_say(out, size, "ok");
     return;
-  } else if (cmdsched_is(sub, "print") && !*cmdsched_rest(p)) {
+  } else if (con_is(sub, "print") && !*con_rest(p)) {
     cmdsched_print(s, out, size);
     return;
-  } else if (cmdsched_is(sub, "remove")) {
-    cmdsched_word(p, w, sizeof w);
+  } else if (con_is(sub, "remove")) {
+    con_word(p, w, sizeof w);
     if (w[0]) {
       long i = cmdsched_index(s, w);
-      if (i >= 0) cmdsched_take(s, (int)i), cmdsched_say(out, size, "ok");
-      else cmdsched_say(out, size, "AFXERROR: Invalid command index.");
+      if (i >= 0) cmdsched_take(s, (int)i), con_say(out, size, "ok");
+      else con_say(out, size, "AFXERROR: Invalid command index.");
       return;
     }
-  } else if (cmdsched_is(sub, "save") || cmdsched_is(sub, "load")) {
-    p = cmdsched_word(p, w, sizeof w);
-    if (w[0] && !*cmdsched_rest(p)) {
-      int save = cmdsched_is(sub, "save");
+  } else if (con_is(sub, "save") || con_is(sub, "load")) {
+    p = con_word(p, w, sizeof w);
+    if (w[0] && !*con_rest(p)) {
+      int save = con_is(sub, "save");
       int r = save ? cmdsched_save(s, w) : cmdsched_load(s, w);
-      cmdsched_say(out, size, "%s command system: %s.", save ? "Saving" : "Loading",
+      con_say(out, size, "%s command system: %s.", save ? "Saving" : "Loading",
                    r > 0 ? "OK" : r < 0 ? "ERROR (curves and formatted commands are not ported)" : "ERROR");
       return;
     }
-  } else if (cmdsched_is(sub, "edit")) {
+  } else if (con_is(sub, "edit")) {
     char at[64];
-    p = cmdsched_word(p, w, sizeof w);
-    cmdsched_word(p, at, sizeof at);
-    int start = cmdsched_is(w, "start"), start_time = cmdsched_is(w, "startTime"), start_tick = cmdsched_is(w, "startTick");
-    if (cmdsched_is(w, "cmd")) {
+    p = con_word(p, w, sizeof w);
+    con_word(p, at, sizeof at);
+    int start = con_is(w, "start"), start_time = con_is(w, "startTime"), start_tick = con_is(w, "startTick");
+    if (con_is(w, "cmd")) {
       cmdsched_edit_cmd(s, p, out, size);
       return;
     }
@@ -388,11 +357,11 @@ static inline void cmdsched_console(cmdsched* s, const char* line, char* out, si
       if (start) cmdsched_shift(s, 1, s->last_time), cmdsched_shift(s, 0, s->last_tick);
       else if (start_time) cmdsched_shift(s, 1, at[0] ? strtod(at, NULL) : nextafter(s->last_time, INFINITY));
       else cmdsched_shift(s, 0, at[0] ? strtod(at, NULL) : s->last_tick);
-      cmdsched_say(out, size, "ok");
+      con_say(out, size, "ok");
       return;
     }
   }
-  cmdsched_say(out, size,
+  con_say(out, size,
                "mirv_cmd enabled [...] - Control if command system is enabled (by default it is).\n"
                "mirv_cmd addTick <command> - Adds a command at the current tick.\n"
                "mirv_cmd add <command> - Adds a command at the current time.\n"
