@@ -26,6 +26,7 @@ Source: https://github.com/advancedfx/advancedfx, MIT (see THIRD_PARTY.md).
 
 1. **Console commands in the game.** Started (2026-11-16): `mirv_campath` is registered through `ICvar::RegisterConCommand` (slot 42) and shares the UDP handler. The next `mirv_*` commands reuse `console_cmd`.
    `mirv_cmd` (2026-12-14): all of `shared/CommandSystem.cpp` except `addCurves` and formatted commands, in `cmdsched.h`. The tick is `GetDemoFile()->GetDemoTick()` plus the interpolation amount, the time is curtime, as in HLAE.
+   HLAE's names (2026-12-14): `mirv_input` and `mirv_colors` are console commands too, and every `mirv_*` name also works over UDP next to the old one. One callback serves all of them: the engine passes the callback object, which carries the name.
    Register `mirv_*` commands with the
    engine's `ICvar`, so everything below runs from the console, cfgs and binds,
    as well as from our UDP port.
@@ -35,10 +36,12 @@ Source: https://github.com/advancedfx/advancedfx, MIT (see THIRD_PARTY.md).
    cubic interpolation, save and load. It's plain C++ and ports almost as is. It
    plugs into the SetUpView override we already have.
 3. **mirv_input and mirv_camio.** A free camera, plus camera import and export.
+   `mirv_input` started (2026-12-14): `camera`, `end`, `position`, `angles` and `fov` drive the UDP `fly` camera. Still to port: keyboard and mouse control (`cfg`), `mem` and `fov real`.
 4. **mirv_fov, mirv_time.** Small. They need the game clock and the FOV hook.
 5. **Game-side looks:** `mirv_deathmsg`, `mirv_replace_name`, `mirv_colors`,
    `mirv_glow`, `mirv_noflash`, `mirv_viewmodel`, `mirv_sky`, `mirv_fix`. Each one
    needs its own patterns found again in the Linux binaries.
+   `mirv_colors glow` done (2026-12-14) on the x-ray colour hook (`glow`), which is HLAE's setGlowColor hook.
 6. **Entities and events:** `mirv_listentities`, the game event hooks, the schema
    system.
 7. **mirv_streams** (recording passes, depth and matte): a Vulkan rewrite.
